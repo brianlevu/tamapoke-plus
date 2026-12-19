@@ -72,7 +72,12 @@ int main() {
     bool names = strstr(go, "EXPLOR") || strstr(go, "ERKUND") || strstr(go, "ESPLOR");
     for (StrId p : PLACES) if (strstr(go, T(p))) names = true;
     if (names) { printf("GO BUTTON  %s \"%s\" names a place\n", LANG[l], go); bad++; }
-    static const StrId TITLES[] = { S_CHOOSE_REGION, S_CHOOSE_STARTER, S_MOVE_PICK, S_PARTY_FULL, S_BOX_SWAP, S_LEARN_Q, S_BTL_WIN };
+    static const StrId TITLES[] = { S_CHOOSE_REGION, S_CHOOSE_STARTER, S_MOVE_PICK, S_PARTY_FULL, S_PARTY_REPLACE, S_BOX_SWAP, S_LEARN_Q, S_BTL_WIN };
+    // v13d: the party/box prompts over the ring are ONE line of size 2 in
+    // a 320 px box (26 characters), with no name in them to overflow it
+    static const StrId ONE_LINE[] = { S_PARTY_REPLACE, S_BOX_SWAP };
+    for (StrId t : ONE_LINE)
+      if (strlen(T(t)) > 320 / 12 || strchr(T(t), '%')) { printf("ONE LINE  %s \"%s\"\n", LANG[l], T(t)); bad++; }
     for (StrId t : TITLES) {
       const char *v = T(t);
       for (const char *q = v; *q; q++) {

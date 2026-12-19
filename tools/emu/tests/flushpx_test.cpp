@@ -58,7 +58,8 @@ extern bool menuOpen, cardOpen, partyOpen, bagOpen, clockOpen, playerOpen, gymOp
 extern uint8_t cardPage;
 extern uint32_t feedMenuUntil;
 void startBattle(int16_t dex, uint8_t lvl);
-extern bool battleOpen;
+extern bool battleOpen, gPlatformOff;
+void btlAnimStart(uint8_t tag);
 
 static int fails = 0;
 static void ck(bool c, const char *m) { printf("  %s  %s\n", c ? "ok  " : "FAIL", m); if (!c) fails++; }
@@ -167,7 +168,7 @@ int main() {
       snprintf(m, sizeof m, "back to main from %s: full flush", e.n);
       ck(g.full, m);
     }
-    for (uint8_t p = 0; p < 4; p++) { cardOpen = true; cardPage = p; for (int i = 0; i < 5; i++) frame(); }
+    for (uint8_t p = 0; p < 3; p++) { cardOpen = true; cardPage = p; for (int i = 0; i < 5; i++) frame(); }   // v13e: 3 pages
     cardOpen = false; cardPage = 0; frame();
 
     // off: DISPOFF scrambles the emulated GRAM; the wake must resend all of it
@@ -182,6 +183,34 @@ int main() {
     battleOpen = false;
     for (int i = 0; i < 10; i++) frame();
     glassOk(b, "screens, wake, battle");
+  }
+
+  printf("== the battle: platforms, and an attack each way\n");
+  {
+    // v13: the platforms and the hit sequence write the canvas between full
+    // flushes. A platform that comes or goes (a faint, a swap) and every
+    // frame of a lunge, flash, shake and burst must reach the glass.
+    uint32_t b = bad0();
+    startBattle(9, 50);
+    for (int i = 0; i < 20; i++) frame(50);
+    gPlatformOff = true;  for (int i = 0; i < 4; i++) frame(50);
+    gPlatformOff = false; for (int i = 0; i < 4; i++) frame(50);
+    uint32_t worstAtk = 0, n = 0; uint64_t sm = 0;
+    for (int dir = 0; dir < 2; dir++) {
+      btlAnimStart((uint8_t)((dir + 1) | ((2 - dir) << 2)));
+      for (int i = 0; i < 20; i++) {
+        Frame f = frame(37);              // ~one hardware frame
+        if (f.full) continue;
+        n++; sm += f.px; worstAtk = std::max(worstAtk, f.px);
+      }
+      for (int i = 0; i < 10; i++) frame(50);
+    }
+    battleOpen = false;
+    for (int i = 0; i < 5; i++) frame();
+    glassOk(b, "battle platforms and attacks");
+    snprintf(m, sizeof m, "an attack's partial frames send avg %llu, worst %u px (%u frames; the glass is ~%u)",
+             (unsigned long long)(n ? sm / n : 0), worstAtk, n, SQUARE_PX * 79 / 100);
+    ck(n >= 30 && worstAtk < SQUARE_PX / 2, m);
   }
 
   printf("== a write that blends over the last frame, with no cover under it\n");

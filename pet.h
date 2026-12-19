@@ -30,17 +30,37 @@ extern void (*petSfx)(uint8_t id);
 // this, a failing NVS write retried on every single loop iteration while the
 // screen was dimmed or the pet was asleep.
 #define SAVE_RETRY_COOLDOWN_MS 5000UL
-// Night, by the RTC: midnight to 06:00. Auto-sleep needs BOTH: the screen off
-// AND this window.
-// The screen alone would pause the game every time you put the device in a
-// pocket -- the creature is supposed to get hungry during the day. The hour
-// alone would send it to bed while you were playing. Set the clock in SETTINGS
-// or over the console with RTCSET; an unset board reads months out and simply
-// never auto-sleeps, which fails in the safe direction (it still drains, and
-// the light button still works by hand).
-#define NIGHT_START 0
-#define NIGHT_END 6
-enum : uint8_t { SLEEP_NONE = 0, SLEEP_AUTO, SLEEP_PLAYER };
+// v13h: the creature keeps its own bedtime (the owner's call, 2026-12-15: "it
+// doesn't make sense on how Pokemon live"). From BEDTIME_HOUR it goes to bed by
+// itself, screen on or off; with the screen on it gets one sleepy tick first
+// (the "Zz" over it, about a minute) and an action in progress finishes first.
+// From bedtime to WAKE_HOUR, asleep, NOTHING drains -- Pet::nightRest() is the
+// one answer, asked by tick() AND syncClock(). After WAKE_HOUR it waits, still
+// asleep and still not draining, for the first look (screen on or a touch),
+// then wakes with a good morning and MORNING_HUNGER less food.
+// The screen going off during the day does NOT put it to sleep: it is meant to
+// get hungry while it sits in a pocket. A clock that was never set (seeded at
+// boot, see Pet::clockUnset) or no clock at all never auto-sleeps, which fails
+// in the safe direction (it still drains, and the light button still works).
+#define BEDTIME_HOUR 20
+#define WAKE_HOUR 7
+// Breakfast is due: 20 is 10 awake minutes of food (-2/min). From a typical
+// bedtime of 60-80 it wakes at 40-60, under the "full" band but well above the
+// hungry line (25), so the first thing a kid does is feed it, not rescue it.
+// v13j: the night has no "up all night". A creature that is awake in the night
+// window (a kid woke it with the light, or a hold kept it up) goes back to bed
+// after this long with no touch -- even with the screen on, which is the case
+// the screen-off rule cannot see: USB power, DEVPOWER ON, a dev session (Bom's
+// board, v13e: powered all night, drained to zero, ran away). The sketch reports
+// the time since the last touch in nightIdleMs; console traffic is not a touch.
+// The day is unchanged.
+#define NIGHT_IDLE_BED_MS 600000UL
+#define MORNING_HUNGER 20
+#define MORNING_FOOD_FLOOR 15   // the offline floor: a good morning never starves it
+// SLEEP_WAIT: slept through the night and now waiting for you after WAKE_HOUR.
+// It rides the existing sleepAuto byte (checkpoint and "slpa"); an older build
+// reads 3 as "nobody's" and simply leaves it asleep.
+enum : uint8_t { SLEEP_NONE = 0, SLEEP_AUTO, SLEEP_PLAYER, SLEEP_WAIT };
 #define DEF_TRAIN_TICKS 60                 // minutos de bienestar por +1 de DEF
 
 // ceremonias de fin de ciclo
@@ -57,6 +77,13 @@ enum : uint16_t {
 #define MED_COUNT 8
 
 uint8_t moveUnlockLevel(int16_t dex, uint8_t idx);
+// The moves a creature of this species starts with at this level (pet.cpp):
+// relearnFromLevel(), the PARTY console specimen and the load repair all ask it.
+void defaultMovesFor(int16_t dex, uint8_t lvl, uint8_t *moves);
+// v13q: a stored creature that knows NO move gets its level's set; true when it
+// changed (only that record's moves[] bytes). Idempotent: a creature with any
+// move, or one whose learnset gives nothing at its level, is left alone.
+bool repairEmptyMoves(PartyMon &m);
 
 // ---------------------------------------------------------------------------
 // Which regions have their sprite pack on the microSD.
@@ -148,6 +175,21 @@ public:
   // and bits 1-151 keep exactly their old meaning.
   uint8_t dexReg[(DEX_COUNT + 7) / 8] = { 0 };       // criados
   uint8_t dexShinyReg[(DEX_COUNT + 7) / 8] = { 0 };  // criados en version shiny
+  // v13i: the Pokedex has THREE levels, like FireRed's and HGSS's.
+  //   dexReg    RAISED -- it was your live pet. Unchanged in meaning: the egg
+  //             pool, Eevee's branch and the legendary odds all still ask it.
+  //   dexCaught CAUGHT -- it was ever in your party or box (a wild catch, a
+  //             farewell banking it, an imported save holding it).
+  //   dexSeen   SEEN   -- you met it: a wild encounter, or a gym, Elite 4 or
+  //             link rival sent it out against you.
+  // RAISED implies CAUGHT implies SEEN, and ONE setter chain holds that:
+  // registerSpecies() -> markCaught() -> markSeen(). Nothing else sets a bit.
+  // dexReconcile() re-asserts it on every load, so a save written before these
+  // existed (or by a build that dropped one) comes back consistent. Same
+  // prefix rule as dexReg on a resize; the player checkpoint carries them in its
+  // v3 tail under the same dex dimension (pet.cpp).
+  uint8_t dexSeen[(DEX_COUNT + 7) / 8] = { 0 };
+  uint8_t dexCaught[(DEX_COUNT + 7) / 8] = { 0 };
   // racha de cuidado diario (del jugador: persiste entre crianzas)
   uint16_t streak = 0, bestStreak = 0;
   uint32_t lastCareDay = 0;
@@ -284,10 +326,23 @@ public:
   int16_t eggByRegion[REGION_COUNT] = { 0 };
   void setRegion(uint8_t r);
   const char *regionName() const { return REGIONS[region % REGION_COUNT].name; }
-  // How much of one region's dex is filled in, for the Pokedex header.
+  // How much of one region's dex is RAISED (the gameplay meaning).
   uint16_t registeredCountIn(uint16_t lo, uint16_t hi) const {
     uint16_t n = 0;
     for (uint16_t d = lo; d <= hi && d <= DEX_COUNT; d++) if (isRegistered(d)) n++;
+    return n;
+  }
+  // v13i: how much of one region's dex is CAUGHT -- what every Pokedex count
+  // on the glass shows ("DEX 37/1028", a region's "KANTO 37/152").
+  uint16_t caughtCountIn(uint16_t lo, uint16_t hi) const {
+    uint16_t n = 0;
+    for (uint16_t d = lo; d <= hi && d <= DEX_COUNT; d++) if (isCaught(d)) n++;
+    return n;
+  }
+  uint16_t caughtCount() const { return caughtCountIn(1, DEX_COUNT); }
+  uint16_t seenCount() const {
+    uint16_t n = 0;
+    for (uint16_t d = 1; d <= DEX_COUNT; d++) if (isSeen(d)) n++;
     return n;
   }
 
@@ -391,7 +446,34 @@ public:
   uint8_t trMaxSpe() const { return trMaxFor(ivSpe); }
   void play();
   void toggleLight();
-  bool isNightHour() const;
+  bool isNightHour() const;     // BEDTIME_HOUR..WAKE_HOUR on a clock we trust
+  // A clock we trust: set, not seeded, and not reading before 2024 (an RTC that
+  // lost power and an emulator both read decades out). Untrusted = no bedtime.
+  static constexpr uint32_t CLOCK_SANE_EPOCH = 1704067200UL;   // 2024-01-01
+  bool clockKnown() const { return lastSeenEpoch >= CLOCK_SANE_EPOCH && !clockUnset; }
+  // Asleep in the night window or waiting for the morning look: no food, joy or
+  // hygiene drain, no poop, no care mistakes. THE single answer for tick() and
+  // syncClock() -- CLAUDE.md trap 1.
+  bool nightRest() const;
+  bool waitingForMorning() const { return sleeping && sleepAuto == SLEEP_WAIT; }
+  // The sleepy beat: bedtime came with the screen on. RAM only.
+  bool drowsy() const { return drowsyBeat; }
+  // Set by the sketch every loop: an action is in progress (minigame, battle,
+  // bath, a dialog). Bedtime waits for it. eating() and evolving() count too.
+  bool bedtimeHold = false;
+  // Set by the sketch every loop: ms since the last touch (or screen wake by a
+  // hand). At night, NIGHT_IDLE_BED_MS of it puts an awake creature to bed,
+  // whatever held it up. RAM only; 0 (a touch just now) is the safe default.
+  uint32_t nightIdleMs = 0;
+  // The first look after WAKE_HOUR (screen on, a touch, a boot): wakes a
+  // creature that is waiting, drops MORNING_HUNGER food, sets goodMorning for
+  // the sketch's toast. Returns whether it woke.
+  bool lookedAt();
+  bool goodMorning = false;     // RAM: the sketch shows the toast and clears it
+  // The RTC was seeded at boot rather than set by anyone: its hour means
+  // nothing, so no bedtime. Persisted in the pet checkpoint's reserved tail byte
+  // (bit 0); setClock() clears it.
+  bool clockUnset = false;
   void setScreenOff(bool off);  // the sketch reports the PWR button
   bool screenIsOff = false;
   void dbgTick() { tick(); }   // tests drive minutes directly; tick() is private
@@ -484,6 +566,8 @@ public:
   void dbgLegacyFirstBoot() {
     memset(dexReg, 0, sizeof(dexReg));
     memset(dexShinyReg, 0, sizeof(dexShinyReg));
+    memset(dexSeen, 0, sizeof(dexSeen));
+    memset(dexCaught, 0, sizeof(dexCaught));
     newEgg();                       // empty Pokedex: starterPick comes back on
   }
   void dbgRunawayReady() { fullness = joy = energy = hygiene = 0; neglectTicks = RUNAWAY_TICKS; }  // test
@@ -515,6 +599,23 @@ public:
   bool isShinyRegistered(int16_t dex) const {
     return dex >= 1 && dex <= DEX_COUNT && (dexShinyReg[(dex - 1) >> 3] & (1 << ((dex - 1) & 7)));
   }
+  bool isCaught(int16_t dex) const {
+    return dex >= 1 && dex <= DEX_COUNT && (dexCaught[(dex - 1) >> 3] & (1 << ((dex - 1) & 7)));
+  }
+  bool isSeen(int16_t dex) const {
+    return dex >= 1 && dex <= DEX_COUNT && (dexSeen[(dex - 1) >> 3] & (1 << ((dex - 1) & 7)));
+  }
+  // The setter chain (see dexSeen). Each only ever ADDS a bit, so the Pokedex
+  // can never shrink, and each marks the save dirty only when a bit is new.
+  void markSeen(int16_t dex);
+  void markCaught(int16_t dex);      // and seen
+  // caught |= raised, seen |= caught. Idempotent; load() runs it.
+  void dexReconcile();
+  // caught |= every species in the party and the box -- "ever in your party or
+  // box" for a save written before CAUGHT existed. setup() runs it after both
+  // records have loaded (the party is not Pet's to load). Idempotent.
+  // true when it marked anything new (v13q: the caller saves at once)
+  bool dexAbsorbOwned(const Party &p);
   uint16_t registeredCount() const;
   bool lineHasUnregistered(int16_t base) const;
   uint8_t eggRarity() const;       // rareza del huevo actual (sin revelar especie)
@@ -655,7 +756,11 @@ private:
   void snapshotForParty();          // copy into endedMon before newEgg() wipes it
   void checkMedals();
   void tick();
-  void applyAutoSleep();
+  // The bedtime rule, for this minute. screenOff: the live screen state, or
+  // true for the offline catch-up (a board switched off is a screen off).
+  void applyAutoSleep(bool screenOff);
+  void goToBed();
+  bool drowsyBeat = false;
   void hatch();
   void registerSpecies(int16_t dex);
   bool saveCoreSnapshot();
@@ -669,3 +774,43 @@ private:
   void load();
   static uint8_t clamp100(int v) { return v < 0 ? 0 : (v > 100 ? 100 : v); }
 };
+
+// ---------------------------------------------------------------------------
+// v13h: the creature says hello when the screen wakes (the owner: "the first
+// reaction from pokemon is saying hello to the user like hello Denis").
+//
+// Pure logic, so the tests drive it without a panel: greetPick() chooses the
+// line, greetFormat() writes it in the active language with the trainer's name.
+// The sketch decides WHEN (uiWakeGreet): a full greeting only after the screen
+// was off/dim for GREET_AWAY_MS, never asleep, never off the home screen.
+enum : uint8_t {
+  GR_MORNING = 0, GR_AFTERNOON, GR_EVENING,   // a new part of the day
+  GR_MISSED, GR_HUNGRY, GR_MESSY,             // the state says something
+  GR_PLAY, GR_HI, GR_BACK, GR_YAY, GR_AGAIN,  // the random pool (PLAY: happy and full)
+  GR_BEST,                                    // rare: GREET_BEST_PCT of random picks
+  GR_COUNT, GR_NONE = 0xFF
+};
+#define GREET_AWAY_MS (3UL * 60 * 1000)        // shorter (auto-off is 120 s): just the hop
+#define GREET_MISSED_MS (2UL * 60 * 60 * 1000) // "Missed you"
+#define GREET_BEST_PCT 5
+#define GREET_HUNGRY_BELOW 25                  // the same line statusMsg() calls hungry
+// What the last greeting was, so it never says the same line twice in a row and
+// says "Good afternoon" once per afternoon rather than on every wake. RAM only.
+struct GreetMemo {
+  uint8_t last = GR_NONE;
+  uint8_t band = GR_NONE;   // GR_MORNING/AFTERNOON/EVENING already said today-ish
+};
+// The part of the day by the creature's clock, or GR_NONE with no trusted clock.
+uint8_t greetBand(const Pet &p);
+// Context first (hungry, messy, missed you, a new part of the day), then the
+// rare one, then the random pool. Never `m.last`. Updates m.
+uint8_t greetPick(const Pet &p, uint32_t awayMs, GreetMemo &m, uint32_t rnd);
+// The trainer has a real name: set, and not the "TRAINER" placeholder.
+bool greetNamed(const Pet &p);
+// Which form of the line (v13j `plain`, v13n `one`). GF_PLAIN drops the name:
+// the sketch uses it when the named line needs two lines and those would cover
+// the creature's head. GF_ONE (v13n) is the shorter named line it tries first
+// (S_GR1_*; a line with no short form gives its named line). With no trainer
+// name, every form is the plain line.
+enum : uint8_t { GF_NAMED = 0, GF_PLAIN = 1, GF_ONE = 2 };
+void greetFormat(char *out, size_t n, uint8_t line, const Pet &p, uint8_t form = GF_NAMED);

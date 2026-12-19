@@ -43,6 +43,7 @@ int main() {
   ck("danger text / day", UI_TEXT_BAD, UI_BG_DAY, 4.5);
   ck("body text / night", UI_INK_NIGHT, UI_BG_NIGHT, 4.5);
   ck("ink / neutral surface", UI_INK, UI_TRACK, 4.5);
+  ck("disabled chip text / track", UI_DISABLED_TEXT, UI_TRACK, 4.5);   // was 0x8410: 2.59:1
 
   // WCAG non-text contrast for meaningful UI graphics. The care hues are
   // outlined in ink, so that is their adjacent colour on a day scene; on a

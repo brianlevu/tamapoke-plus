@@ -17,8 +17,8 @@ Personal, non-commercial fan project. Code MIT; sprites CC BY-NC (PMD SpriteColl
 | `audio.cpp/.h` | ES8311 codec over I2S |
 | `rtcbat.cpp/.h` | PCF85063 RTC + AXP2101 battery/PMU/PWR button |
 | `sdmon.cpp/.h` | SD sprite streaming + USB `PUT` file transfer |
-| `usblink.cpp/.h` | USB link watchdog: when to re-plug a dead serial link (pure logic, tested in `usblink_test`) |
-| `usbhw.cpp/.h` | The USB-Serial-JTAG registers it reads and the pull-up it drops (board only; the emulator stubs it in `host_impl.cpp`) |
+| `usblink.cpp/.h` | USB link monitor: when the serial link died, and the NVS death record's format (pure logic, tested in `usblink_test`) |
+| `usbhw.cpp/.h` | The USB-Serial-JTAG registers it reads, read-only (board only; the emulator stubs it in `host_impl.cpp`) |
 | `pin_config.h` | Board pinout — from the official Waveshare repo, don't invent values |
 | `tools/*.py` | Sprite pipeline (PMD fetch/pack, thumbs, bundle, USB send) |
 | `tools/emu/` | Desktop emulator: runs the real firmware in an SDL window |
@@ -514,35 +514,52 @@ On hardware, verify over the serial console (115200):
   actionable: the board never used to say what it was doing. `flush_test`
   asserts the crumb names the screen actually on the panel, since a report that
   points at the wrong screen is worse than none.
-- **The USB link heals itself (v12f).** On 2026-12-14 board B's serial died
-  for good four times while the game ran on. Even esptool's DTR/RTS reset
-  failed, and that reset is done by the USB-Serial-JTAG *hardware*, so the wedge
-  is below HWCDC. The CPU clock was ruled out: 3 of the 4 died at 240 MHz with
-  the screen on, and 240/80 MHz is a PLL-to-PLL switch on the S3. Only a
-  disconnect cleared it. `usblink.cpp` decides when to fake one; `usbhw.cpp`
-  does it: the D+ pull-up goes off for 200 ms and the host re-enumerates.
-  Three triggers, all gated on VBUS (on battery it never acts):
-  - no SOF for 3 s (tries at 3 s, 30 s and 5 min, then it stops until SOF returns);
-  - a screen wake when no host has polled or sent a line for a minute;
-  - a stall: the host polls, data waits in the IN FIFO and does not move for 5 s.
-  HEALTH's `usb` line shows the clocks (`sof= tok= rx=` ms ago), the IN FIFO
-  addresses, the bus errors and the heal counts. The counts live in RTC memory,
-  so they survive the chip reset a port open can cause. `USBRESET [FULL]` runs
-  the heal on demand. **Never clear the SOF interrupt bit**: the IDF monitor
-  behind `isPlugged()` owns it. `usbhw.cpp` reads and clears only the IN-token
-  and error bits.
+- **A dead USB link leaves a record (v12g).** On 2026-12-14 the serial died
+  for good on both boards while the game ran on, each time 20-45 s after heavy
+  drawing. Even esptool's DTR/RTS reset failed, and the USB-Serial-JTAG
+  *hardware* does that reset, so the wedge is below HWCDC; only a PMU power
+  cycle cleared it. v12f tried to heal it by dropping the D+ pull-up: the
+  board left the bus for good, and a heal fired on a live link. **Do not bring
+  the auto-heal back.** v12g only watches:
+  - HEALTH's `usb` line (also in the heartbeat, SLEEP and WAKE): `sof= tok= rx=`
+    ms ago, the IN FIFO addresses, bus errors, `flaps=` (isPlugged changes),
+    `dead=` and `deaths=`. It is sampled at the top of `loop()`, BEFORE the
+    console, or the first HEALTH after a boot reads a fake `sof=1677ms`.
+  - When SOF stops for 3 s on USB power (after SOF was seen this boot), a
+    64-byte record goes to NVS namespace **`usbdeath`**, key `d`; 60 s later
+    key `a` says whether `loop()` still ran. One of each per boot, and none
+    when `nvsLowOnSpace()`. RTC memory would not do: the power cycle wipes it.
+  - The next boot prints them (`usbdeath prev ...`), and so does HEALTH.
+    `USBDEATH` prints; `USBDEATH CLEAR` removes the two keys.
+  - **The save never sees it**: it is outside "tamapoke", so EXPORT, IMPORT
+    and WIPE do not touch it. The emulator's `Preferences` stub is
+    namespace-aware for this reason (other namespaces store `ns/key`).
+  **Never clear the SOF interrupt bit**: the IDF monitor behind `isPlugged()`
+  owns it. `usbhw.cpp` reads and clears only the IN-token and error bits.
 - `SPEC <dex>` `LVL <n>` `IV <a> <d> <s> <h>` `HATCH` `SHINY` `EGGS` (20 eggs) `GAL`
 - `MISS <n>` set the care mistakes (`desc=` on STATS); each one delays every
   evolution by a level, so `MISS 0` forgives a neglected start
 - `TR <atk> <def> <spe>` set the training (this game's EVs); clamped to
   `trMaxFor(iv)`, so it cannot build a creature the player could not raise
 - `PARTY` / `PARTY <dex>` / `PARTY CLEAR` inspect, fill and empty the party
+- `BOXADD <dex> <level>` (v13j, dev) a NEW creature into the first empty box
+  slot, else the party if it has room: a hatch's random IVs, its learnset's
+  moves at that level, full care. Prints `added <NAME> Lv.n box=slot` (or
+  `party=slot`), `box full`, or `BOXADD BAD` for a bad dex or level (1-100).
+  Leaves the live creature and the rest of the save alone; only the box/party
+  blob and the Pokedex CAUGHT bit change. `boxadd_test` pins it.
 - `BATTLE <dex> [lvl]` start a fight (debug entry until gyms exist)
 - `EGG <dex> [shiny]` hatch a chosen species: the legendary (3 perfect IVs) and
   shiny (IV floor 20) guarantees fire only inside `hatch()`, so this is the only
   way to reach them — `SHINY` just flips the flag on an already-hatched pet
 - `BYE` / `RUN` / `ABANDON` — the three endings · `BEEP` audio · `LS` / `PUT` SD files
 - `TIME <epoch>` / `RTCSET <epoch>` — offline-progression and clock paths
+- `DEVPOWER ON|OFF` — a dev switch: holds the automatic power saves (auto-off
+  through `autoOffAllowed()`, the idle dim in `updateBrightness()`) off so the
+  USB serial link stays up on a desk. **RAM only**: never in NVS or the save,
+  and `setup()` clears it, so every boot is OFF and a board in a child's hands
+  always sleeps. STATS and HEALTH print `devpower=on|off`; PWR and `SLEEP`
+  still turn the screen off, being asked for. `devpower_test` pins all of it.
 
 To exercise long-horizon logic in minutes, temporarily lower `PET_TICK_MS`,
 `MINUTES_PER_LEVEL` and `FAREWELL_AGE_MIN` in `pet.h`.
@@ -1418,38 +1435,61 @@ creature:
 
 | path | when | floor |
 |---|---|---|
-| `syncClock()` | the board was switched off | 15 |
-| `tick()`, asleep | any time | 30 / 35 / 45, and the neglect check is skipped |
+| `syncClock()` | the board was switched off | 15 awake; **nothing drains** in night rest |
+| `tick()`, asleep | a daytime nap | 30 / 35 / 45, and the neglect check is skipped |
+| `tick()`, asleep, `nightRest()` | 20:00-07:00, and the morning wait | **no drain at all** |
 | `tick()`, awake | the board is left running | **none -- reaches zero** |
 
-So leaving the board RUNNING overnight was punished where switching it OFF was
-not, and an awake creature hit zero on everything in 100 minutes and could run
-away at 160. The fix is `Pet::screenSleep()`: **turning the screen off with PWR
-puts the creature to sleep**, so the sleep floors do the work rather than a new
-rule in the drain. `sleep_test` simulates ten hours and fails if it comes back.
+An awake creature hits zero on everything in 100 minutes and can run away at
+160, so a night spent awake is the hole. v12 closed it with "screen off AND
+00:00-06:00 sleeps it"; **v13h replaced that with the creature's own bedtime**
+(the owner on the real board: "it doesn't make sense on how Pokemon live" -- it
+stayed up all evening pooping and getting hungry unless a kid hit the light).
 
-It needs BOTH the screen off and the night window (00:00-06:00), and both halves
-were arrived at by getting it wrong first. A clock-only bedtime sends the
-creature to bed while somebody is still playing with it. A screen-only rule
-pauses the game every time the device is pocketed, and the creature is meant to
-get hungry during the day. The rule is re-checked every tick rather than only on
-the button, so a device put down at 23:00 goes to bed at midnight.
-
-**Nothing wakes it at 06:00, deliberately.** An auto-wake reopens the hole this
-exists to close: from the sleep floors, food is empty by 06:15 and every stat by
-07:40, so anyone who sleeps past eight finds the creature ready to run away
-again. It sleeps until the screen comes back on -- it wakes when the PLAYER
-does. `sleep_test` puts the auto-wake back and reads `food=0 joy=0 ene=0 hyg=0`
-at 09:00.
+- **`BEDTIME_HOUR` 20 to `WAKE_HOUR` 7.** At bedtime it goes to bed by itself,
+  screen on or off. With the screen on, `applyAutoSleep()` gives it one sleepy
+  tick first (`drowsy()`, the existing "Zz" over the awake sprite), and
+  `bedtimeHold` (the sketch: minigame, sack, speed, battle, bath, a dialog --
+  plus `eating()`/`evolving()`) makes it wait for the action to finish.
+- **`Pet::nightRest()` is THE answer** for "asleep in the night window or
+  waiting for the morning": tick() and syncClock() both ask it (trap 1). In it
+  food, joy and hygiene do not move; energy restores as any sleep does.
+  `syncClock()` replays each offline minute AT ITS OWN HOUR (lastSeenEpoch walks
+  with the loop) through the same `applyAutoSleep(true)` -- a board switched
+  off is a screen off.
+- **Opening the screen at night does not wake it.** After 07:00 a night's sleep
+  becomes `SLEEP_WAIT` (the existing `sleepAuto` byte, value 3): still asleep,
+  still not draining, until `lookedAt()` -- the first screen-on, touch, light
+  tap or boot -- wakes it with a good morning and `MORNING_HUNGER` (20, floored
+  at 15) less food. **Nothing wakes it at 07:00 by itself, deliberately**: the
+  v12 note stands, an auto-wake hands a late riser a hungry creature, and the
+  wait costs nothing now.
+- **The day is unchanged.** A screen off at noon does not sleep it: it is meant
+  to get hungry in a pocket.
+- **The light button** still puts it to bed early (a nap, the old floors, which
+  becomes the night's sleep at 20:00) and wakes it at night. A kid-woken
+  creature stays up while the screen is on; the screen going off at night sends
+  it back to bed, because an awake night with nobody watching is the old hole.
+- **v13j: 10 minutes with no touch at night puts it to bed, screen on or not**
+  (`NIGHT_IDLE_BED_MS`, `Pet::nightIdleMs`). The screen-off rule cannot see a
+  board that never turns its screen off -- USB power, `DEVPOWER ON`, a dev
+  session -- and Bom's board stayed up all night that way on v13e, drained to
+  zero and ran away. The sketch feeds `nightIdleMs` from `gLastTouchMs` (a
+  touch or a hand waking the screen; console traffic does NOT count, unlike
+  `lastInteract`). It overrides `bedtimeHold`: a game or dialog left open is
+  nobody playing. `Pet::update()` applies it the moment the 10 minutes are up.
+- **An untrusted clock has no bedtime.** `lastSeenEpoch == 0`, or
+  `Pet::clockUnset`: set when setup() had to SEED the RTC, persisted in bit 0
+  of the pet checkpoint's reserved tail byte (`PET_TAIL_RSVD`; every v2 writer
+  put 0 there, which reads as "real clock"), cleared by `setClock()` (SETTINGS
+  or `TIME`). Without it a board with a dead RTC battery would boot at the
+  seeded 00:00 and put the creature to bed a minute later. The emulator boots
+  seeded, so every `--shot` without `--console TIME` has no bedtime either.
 
 `isNightHour()` must keep working whether or not the window crosses midnight.
-With `NIGHT_START 0` the plain `h >= START || h < END` is true for EVERY hour,
-which put the creature to sleep the moment the screen went off at noon --
+With a start of 0 the plain `h >= START || h < END` is true for EVERY hour,
+which once put the creature to sleep the moment the screen went off at noon --
 caught by `sleep_test` the same minute the window was narrowed.
-
-A board whose RTC was never set reads months out and so never auto-sleeps. That
-fails in the safe direction -- it keeps draining and the light button still
-works -- and the clock is settable from SETTINGS or `RTCSET`.
 
 The runaway deliberately does **not** ask for confirmation -- a pet you have to
 authorise to leave is not at stake. A confirmation was added when this was first
@@ -1623,6 +1663,12 @@ per save is the real fix.
   callers, because the one case where flushing must NOT happen -- a `WIPE`
   waiting to restart, where the shutdown handler would write the deleted
   creature straight back -- has to be impossible for the next caller to forget.
+  **`IMPORT` is the same case** and missed it until v13j: its restart flushed
+  the live creature over the save just imported, so a restore could never
+  replace a running creature (found on a board). Every path that rewrites NVS
+  and then restarts sets `saveInhibited`; `importboot_test` pins it, and the
+  emulator's shutdown-handler stub now KEEPS the handler (it used to drop it,
+  which is why no test could see this).
   An earlier attempt put that guard on `Pet` instead and broke `console_test`,
   which wipes the shared global pet and keeps using it.
 - **The party handover used to live only in RAM.** `update()` hands the creature

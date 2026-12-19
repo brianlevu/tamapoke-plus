@@ -93,7 +93,7 @@ CORE=("$ROOT/gbsynth.cpp" "$ROOT/soundseq.cpp" "$ROOT/pet.cpp" "$ROOT/i18n.cpp" 
 FLAGS=(-std=c++17 -O1 -w -I"$EMU" -I"$ROOT" -DSPRITE_DIR="\"$SPRITE_DIR\"")
 
 # these drive setup()/loop()/render(), so they need the sketch itself
-needs_sketch() { case "$1" in ello_test|layout_test|touch_test|flush_test|joy_test|anim_test|swipe_test|lan_test|console_test|hit_test|starter_test|release_test|focus_test|explore_test|power_test|avatar_test|nav_test|scene_test|kbd_test|cost_test|flushpx_test|usblink_test) return 0;; *) return 1;; esac; }
+needs_sketch() { case "$1" in ello_test|layout_test|touch_test|flush_test|joy_test|anim_test|swipe_test|lan_test|console_test|hit_test|starter_test|release_test|focus_test|explore_test|power_test|avatar_test|nav_test|scene_test|kbd_test|cost_test|flushpx_test|usblink_test|dexgrid_test|martart_test|careicon_test|exploregap_test|dexcard_test|sheetpill_test|dialogstyle_test|menustyle_test|navalt_test|btlmenu_test|btlswitch_test|v13d_test|devpower_test|v13e_test|v13f_test|dexstate_test|v13h_test|v13g_test|v13j_test|boxadd_test|importboot_test|v13k_test|life_test|v13m_test|v13n_test|v13o_test|v13p_test|v13p2_test|v13p3_test|v13q_test|v13s_test|food_test) return 0;; *) return 1;; esac; }
 
 # and these are standalone: gbsynth.cpp has no Arduino dependency at all, which
 # is the point of it -- linking the game core in would only demand stubs for

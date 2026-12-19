@@ -8,6 +8,8 @@
 #include "items.h"
 #include "party.h"
 #include "battle.h"
+#include "inventory.h"
+#include "life.h"      // v13m: the life shots set LifeDay flags
 #include <chrono>
 #include <string>
 #include <deque>
@@ -35,7 +37,7 @@ volatile int g_touchX = 0, g_touchY = 0;
 volatile bool g_touchDown = false;
 
 // millis() lives in clock.cpp so the headless tests share it
-void FakeESP::restart() { Serial.println("emu: ESP.restart() -> exiting"); exit(0); }
+void FakeESP::restart() { emuRunShutdownHandlers(); Serial.println("emu: ESP.restart() -> exiting"); exit(0); }
 
 // --- stdin-backed serial ---
 static std::deque<std::string> g_lines;
@@ -176,6 +178,7 @@ void startBattle(int16_t dex, uint8_t lvl);
 extern Combatant btlYou, btlFoe;
 extern uint32_t btlLungeUntil[2], btlHitUntil[2];
 extern uint8_t btlMenu;
+struct PetBox { int16_t x, y, w, h; }; extern PetBox gPetBox;   // v13n: greet_tall
 void startTrainerBattle(uint8_t idx, bool hard);
 uint8_t currentExploreRegion();
 bool startWildBattle(uint8_t region, bool hard);
@@ -187,12 +190,13 @@ extern uint8_t galleryRegion;
 #include "sdmon.h"
 extern uint8_t galleryPage; extern int16_t galleryDetail; extern PmdMon galleryPmd;
 uint16_t regionDexSize(uint8_t r);
-extern uint8_t gymRegion;
+extern uint8_t gymRegion; extern uint8_t gymPage;
 extern bool gymPick, galleryPick;
 int wavMain(const char *path, const char *demo);
 extern bool lanOpen;
 extern uint8_t btlMyAct;
 extern uint8_t btlTrainGain, btlTrainWhich;
+extern uint8_t btlResKind, btlBallUsed, wildDropN; extern ItemKey wildDrops[4]; extern bool btlOver, btlWon;
 extern bool lanWantHost;
 extern bool avatarPickOpen;
 #define PICK_LAN 0xFF
@@ -219,7 +223,7 @@ extern uint8_t cardPage;
 extern uint32_t feedMenuUntil; extern bool releaseConfirm, releaseLive, bagOpen; extern uint8_t releaseStep; extern bool clockEdit; void startSpeedGame(); void startBath(); void startGame(); void startSack(); void sackTap();
 // The feed tray's rect is asked of the sketch (main_sdl.cpp cannot see its
 // macros); a copy typed here would silently aim at the old spot if it moved.
-void uiFeedMenuRect(int *x, int *y, int *w, int *h);
+void uiButtonAt(int i, int *cx, int *cy, int *half);
 
 
 #define PANEL 466
@@ -251,29 +255,63 @@ static void writePPM(const char *path) {
 
 void handleSerial();
 void uiConfirmRects(int *b1x, int *b2x, int *y, int *w, int *h);
-void uiEvolveButtonRect(int *x, int *y, int *w, int *h);
+void uiEvolveButtonRect(int *x, int *y, int *w, int *h); bool uiEvolvePillUp();
 uint32_t emuTimeScale();
 // Runs game time forward by `gameMs` through the real loop(), fast: the
 // evolution shots need the animation part-way through and then finished.
+bool emuClockFrozen(); void emuClockStep(uint32_t ms); void emuClockPin(uint32_t ms);
+// v13c: ONE scheme for every shot -- the clock is pinned before setup() and
+// moves only in fixed steps, one loop() per step, so a shot is the same bytes
+// on every run however fast the host. The two lanes that introduced it chose
+// different constants and each was gated on its own frames, so the constants
+// are a per-class profile (shotClockFor) rather than two mechanisms:
+//   battle (btl*, battle*, wild, ...): pin 5 s, 10 ms steps, step then loop,
+//     settle loops unstepped (ello-battle, gated fcb8c20)
+//   everything else: pin 1 s, 20 ms steps, loop then step, settle loops
+//     stepped (ello-v13, gated ef5e269)
+// Pin at >= 1 s, never 0: a millis() of 0 reads as "never" to timestamps.
+struct ShotClock { uint32_t pinMs, stepMs; bool stepFirst, settleSteps; };
+static const ShotClock SHOT_CLOCK_UI     = { 1000, 20, false, true };
+static const ShotClock SHOT_CLOCK_BATTLE = { 5000, 10, true, false };
+static const ShotClock *gShotClock = &SHOT_CLOCK_UI;
 static void shotAdvance(uint32_t gameMs) {
-  uint32_t was = emuTimeScale();
-  emuSetTimeScale(20);
-  uint32_t t0 = millis();
-  while (millis() - t0 < gameMs) loop();
-  emuSetTimeScale(was);
+  const ShotClock &c = *gShotClock;
+  for (uint32_t t = 0; t < gameMs; t += c.stepMs) {
+    if (c.stepFirst) { emuClockStep(c.stepMs); loop(); }
+    else { loop(); emuClockStep(c.stepMs); }
+  }
 }
 
 // --console "LVL 16;MISS 0": serial-console lines run before the shot, through
 // the firmware's own handleSerial(), exactly as if typed on the board.
 static const char *gShotConsole = nullptr;
 
+// The battle shots, and any shot that starts a battle from --console: their
+// frames are made of time (idle poses, the turn's queued lines, the lunge and
+// the hit), and were gated on the battle profile.
+static const ShotClock *shotClockFor(const char *screen) {
+  bool battle = !strncmp(screen, "btl", 3) || !strncmp(screen, "battle", 6) ||
+         !strcmp(screen, "wild") || !strcmp(screen, "gymfight") ||
+         !strcmp(screen, "lanbattle") || !strcmp(screen, "lanwait") ||
+         (gShotConsole && strstr(gShotConsole, "BATTLE"));
+  return battle ? &SHOT_CLOCK_BATTLE : &SHOT_CLOCK_UI;
+}
+
+// v13d: set by a shot's setup when its state cannot be reached with these
+// arguments; shotMode() then writes no picture and exits non-zero, so a
+// stand-in frame can never be filed under the name.
+static const char *gShotRefused = nullptr;
 static void shotPrepare(const char *screen, int lvl, int iv, int dex) {
+  // A shot is the same bytes every run: the clock is pinned (shotClockFor)
+  // and moves only when the harness steps it.
+  gShotClock = shotClockFor(screen);
+  emuClockPin(gShotClock->pinMs);
   setup();
-  for (int i = 0; i < 4; i++) loop();          // let the sketch settle
+  for (int i = 0; i < 4; i++) { loop(); if (gShotClock->settleSteps) emuClockStep(gShotClock->stepMs); }   // let the sketch settle
   // "firstboot" photographs a brand-new save exactly as it comes up: ELLO,
   // already hatched, with nothing set up by this harness.
   bool firstBoot = !strcmp(screen, "starter") || !strcmp(screen, "starterj") ||
-                   !strcmp(screen, "region") || !strcmp(screen, "firstboot") || !strcmp(screen, "x_firstboot5") || !strcmp(screen, "x_firstboot15");
+                   !strcmp(screen, "region") || !strcmp(screen, "firstboot") || !strcmp(screen, "x_firstboot15");
   // The region and starter screens are only reachable from a save an older
   // build left on them now -- a new one starts as ELLO -- so put it there.
   if (firstBoot && strcmp(screen, "firstboot") && strncmp(screen, "x_firstboot", 11)) pet.dbgLegacyFirstBoot();
@@ -314,7 +352,7 @@ static void shotPrepare(const char *screen, int lvl, int iv, int dex) {
   // second one gets there the way a player does: by tapping a region.
   if (!strcmp(screen, "starter")) onTap(233, 108 + 30);        // KANTO
   if (!strcmp(screen, "starterj")) onTap(233, 108 + 72 + 30);  // JOHTO
-  for (int i = 0; i < 2; i++) loop();          // pick up the sprite for the new species
+  for (int i = 0; i < 2; i++) { loop(); if (gShotClock->settleSteps) emuClockStep(gShotClock->stepMs); }   // pick up the sprite for the new species
   cardOpen = galleryOpen = clockOpen = kbOpen = false;
   menuOpen = partyOpen = partyPick = trainOpen = movePickOpen = false;
   if (!strcmp(screen, "battle"))      { cardOpen = true; cardPage = 1; }
@@ -322,7 +360,6 @@ static void shotPrepare(const char *screen, int lvl, int iv, int dex) {
   // medals live on the PLAYER card (its last page), not the creature's card
   else if (!strcmp(screen, "medals")) { uint8_t uiPlayerMedalsPage(); pet.medals = 0x5B; pet.totalMedals = 12;
                                         playerOpen = true; playerPage = uiPlayerMedalsPage(); }
-  else if (!strcmp(screen, "progress")){cardOpen = true; cardPage = 3; }   // the last of CARD_PAGES (4 was out of range)
   else if (!strcmp(screen, "gallery")) {
     // The grid is static and guarded by galleryDirty, so setting galleryOpen
     // alone leaves the screenshot black -- the real UI sets both.
@@ -376,6 +413,14 @@ static void shotPrepare(const char *screen, int lvl, int iv, int dex) {
     // screen (shown only when canEvolveNow() says so), then EVOLVE in the
     // evolve / keep-form dialog, then the animation. Pair with --console "LVL n".
     for (int i = 0; i < 4; i++) loop();
+    // v13d: no EVOLVE button means no evolution to show -- refuse, rather
+    // than tap the empty spot and photograph whatever that does (dex 6 gave
+    // a sleeping Charizard as "evolving", byte-identical to x_sleep)
+    if (!pet.wantEvolveButton()) { gShotRefused = "no EVOLVE button: this creature cannot evolve now (try --dex 4 --lvl 20 --console 'LVL 20')"; return; }
+    // v13g: a celebration holds the pill's band for a few seconds; wait it out
+    // (no-op otherwise), and refuse rather than tap a pill that is not there
+    for (int k = 0; k < 100 && !uiEvolvePillUp(); k++) shotAdvance(100);
+    if (!uiEvolvePillUp()) { gShotRefused = "the EVOLVE pill never came up"; return; }
     { int bx, by, bw, bh; uiEvolveButtonRect(&bx, &by, &bw, &bh);
       onTap((int16_t)(bx + bw / 2), (int16_t)(by + bh / 2)); }  // the red EVOLVE button
     if (strcmp(screen, "evochoice")) {
@@ -388,11 +433,86 @@ static void shotPrepare(const char *screen, int lvl, int iv, int dex) {
       shotAdvance(!strcmp(screen, "evolving") ? 3400 : 6500);
     }
   }
+  else if (!strcmp(screen, "ceremony")) {
+    // The farewell ceremony part-way through (pet.ceremony != 0): the render path
+    // that draws drawCeremony() and the ground-colour header, which no other shot
+    // reaches. 4 s of its 10.
+    pet.startFarewell();
+    shotAdvance(4000);
+  }
   else if (!strcmp(screen, "x_feedmenu")) { feedMenuUntil = millis() + 6000; }
-  else if (!strcmp(screen, "x_feeding")) { feedMenuUntil = millis() + 6000; { int fx, fy, fw, fh; uiFeedMenuRect(&fx, &fy, &fw, &fh); onTap(fx + 30, fy + 30); } shotAdvance(500); }
+  else if (!strcmp(screen, "x_feeding")) { feedMenuUntil = millis() + 6000; { int fx, fy; uiButtonAt(0, &fx, &fy, nullptr); onTap(fx, fy); /* the apple, in the care row */ } shotAdvance(500); }
   else if (!strcmp(screen, "x_bath")) { startBath(); shotAdvance(700); }
   else if (!strcmp(screen, "x_bath2")) { startBath(); shotAdvance(2500); }
   else if (!strcmp(screen, "x_sleep")) { pet.toggleLight(); shotAdvance(600); }
+  // v13h: the creature's own bedtime, with the screen ON. The clock is SET (a
+  // seeded emulator clock has no bedtime, see Pet::clockUnset) to 20:00 on the
+  // same day the home_* shots use. sleep_beat: one tick in, the sleepy "Zz";
+  // sleep_bedtime: the next tick, asleep. Ticks are driven directly: a tick is a
+  // minute of millis(), which the pinned shot clock would take 3000 loops for.
+  else if (!strcmp(screen, "sleep_beat") || !strcmp(screen, "sleep_bedtime")) {
+    uint32_t e = 1764979200u + 20u * 3600u + 30u;
+    void rtcSetEpoch(uint32_t); rtcSetEpoch(e); pet.setClock(e);
+    pet.dbgTick();
+    if (!strcmp(screen, "sleep_bedtime")) { pet.lastSeenEpoch = e + 60; pet.dbgTick(); }
+    while (pet.hasLearnOffer()) pet.declineLearn();   // the awake tick queues --lvl's moves
+    shotAdvance(4000);
+  }
+  // v13h: the wake greeting, at 13:00 on a set clock. The screen goes off, four
+  // minutes pass (over GREET_AWAY_MS), the pet's minutes are run and any learn
+  // prompt they queue declined, then a touch wakes the screen. greet_name is a
+  // named trainer, greet_noname the "TRAINER" placeholder, greet_hungry a
+  // named trainer and food under the hungry line.
+  else if (!strcmp(screen, "greet_name") || !strcmp(screen, "greet_hungry") ||
+           !strcmp(screen, "greet_noname") || !strcmp(screen, "greet_best") ||
+           !strcmp(screen, "greet_best_still") || !strcmp(screen, "greet_tall")) {
+    uint32_t e = 1764979200u + 13u * 3600u + 30u;
+    void rtcSetEpoch(uint32_t); rtcSetEpoch(e); pet.setClock(e);
+    strcpy(pet.trainerName, !strcmp(screen, "greet_noname") ? "TRAINER" : "DENIS");
+    if (!strcmp(screen, "greet_hungry")) pet.fullness = 15;
+    void screenPowerWhy(bool, const char *); void emuClockStep(uint32_t);
+    screenPowerWhy(true, "pwr");
+    emuClockStep(4u * 60u * 1000u);
+    pet.update(millis());
+    while (pet.hasLearnOffer()) pet.declineLearn();
+    pet.poops = 0; pet.hygiene = 100;   // a random poop in those minutes would say "messy"
+    if (!strcmp(screen, "greet_hungry")) pet.fullness = 15;   // the minutes ate a bit more
+    screenPowerWhy(false, "touch");
+    // v13j: greet_best forces the longest line, GR_BEST ("You're my best
+    // friend, DENIS!"), which takes the two-line pill in every language. It is
+    // a rare random pick, so no other shot ever showed it. greet_best is in the
+    // hop (600 ms), greet_best_still after it (1800 ms, the line still up).
+    if (!strncmp(screen, "greet_best", 10) || !strcmp(screen, "greet_tall")) {
+      void uiGreetSay(uint8_t); uiGreetSay(GR_BEST);
+    }
+    // v13n: greet_tall is the frame, while the line is up, where the creature's
+    // head comes highest (uiGreetTopRow, the rule the name check asks): the
+    // gate's two fixed instants caught SNORLAX low (y 142) and missed its
+    // breathing frame at y 130
+    if (!strcmp(screen, "greet_tall")) {
+      int uiGreetTopRow(); bool uiSaying();
+      int top = uiGreetTopRow();
+      for (int i = 0; i < 60 && uiSaying(); i++) {
+        shotAdvance(gShotClock->stepMs);
+        if (gPetBox.w > 0 && gPetBox.y <= top) break;
+      }
+    }
+    else shotAdvance(!strcmp(screen, "greet_best_still") ? 1800 : 600);
+  }
+  // v13h: the good-morning moment. Asleep since 20:00, the clock moves to 08:00
+  // the next day (the wait), and the first touch wakes it.
+  else if (!strcmp(screen, "morning")) {
+    uint32_t e = 1764979200u + 20u * 3600u + 30u;
+    void rtcSetEpoch(uint32_t); rtcSetEpoch(e); pet.setClock(e);
+    pet.dbgTick(); pet.lastSeenEpoch = e + 60; pet.dbgTick();   // in bed
+    uint32_t m = e + 12u * 3600u;                                // 08:00
+    rtcSetEpoch(m); pet.lastSeenEpoch = m; pet.dbgTick();       // waiting for you
+    while (pet.hasLearnOffer()) pet.declineLearn();
+    // the first look: the screen was off overnight and comes back on
+    void screenPowerWhy(bool, const char *);
+    screenPowerWhy(true, "pwr"); screenPowerWhy(false, "touch");
+    shotAdvance(600);
+  }
   else if (!strcmp(screen, "x_game")) { startGame(); shotAdvance(1500); }
   else if (!strcmp(screen, "x_sack")) { startSack(); for(int i=0;i<6;i++){ sackTap(); loop(); } shotAdvance(300); }
   else if (!strcmp(screen, "x_bag")) { bagOpen = true; }
@@ -400,7 +520,86 @@ static void shotPrepare(const char *screen, int lvl, int iv, int dex) {
   else if (!strcmp(screen, "x_release2")) { releaseConfirm = true; releaseLive = true; releaseStep = 2; }
   else if (!strcmp(screen, "x_caress")) { onTap(233, 200); shotAdvance(300); }
   else if (!strcmp(screen, "x_main_later")) { shotAdvance(9000); }
+  // v13l: more life -- one frame per behaviour, at 10:00 on a set clock (the
+  // visitors, gifts and the victory day all need one). Driven through the
+  // sketch's own entry points, so each frame is what the rule draws.
+  else if (!strncmp(screen, "life_", 5)) {
+    bool lifeVisitStart(); void lifeEmote(uint8_t);
+    void lifeOnSceneTap(int16_t, int16_t); void lifeOnPetTap();
+    void lifeOnBattleEnd(bool, int8_t, uint8_t, bool); void lifeGiftStart(uint8_t);
+    bool lifeDreamBegin(); void lifeAnnivFire(uint16_t); void lifeYawn(); void lifeBerryAsk();
+    int lifePetCX(); int lifePetCY(); void rtcSetEpoch(uint32_t);
+    extern bool gDreamBerry, gShimOn; extern uint8_t gDreamBerryCol; extern uint32_t gShimAt, gNapUntil;
+    const uint32_t T10 = 1764979200u + 10 * 3600u;
+    rtcSetEpoch(T10); pet.setClock(T10);
+    strcpy(pet.trainerName, "DENIS");
+    pet.berryKnown = true;
+    shotAdvance(4000);   // settled, and past the wake hop
+    if (!strcmp(screen, "life_visit")) { lifeVisitStart(); shotAdvance(3400); }
+    else if (!strcmp(screen, "life_visit_in")) { lifeVisitStart(); shotAdvance(900); }
+    else if (!strcmp(screen, "life_visit_hop")) { lifeVisitStart(); shotAdvance(7000 + 120); }
+    // v13p2: the walk-in as a strip of 8 frames, 250 ms apart (the gate judges
+    // it as motion): it walks on the ground and the HYG label fades for it
+    else if (!strcmp(screen, "life_walk1") || !strcmp(screen, "life_walk2") || !strcmp(screen, "life_walk3") ||
+             !strcmp(screen, "life_walk4") || !strcmp(screen, "life_walk5") || !strcmp(screen, "life_walk6") ||
+             !strcmp(screen, "life_walk7") || !strcmp(screen, "life_walk8")) {
+      lifeVisitStart(); shotAdvance(250u * (uint32_t)(screen[9] - '0'));
+    }
+    else if (!strcmp(screen, "life_pet")) { onTap((int16_t)lifePetCX(), (int16_t)lifePetCY()); shotAdvance(60); }
+    else if (!strcmp(screen, "life_pet_hop")) { onTap((int16_t)lifePetCX(), (int16_t)lifePetCY()); shotAdvance(900); }
+    else if (!strcmp(screen, "life_berry")) { lifeBerryAsk(); shotAdvance(500); }
+    else if (!strcmp(screen, "life_look")) { onTap(110, 250); shotAdvance(300); }
+    else if (!strcmp(screen, "life_victory")) {
+      // v13m: the certain first visit is spent first, so no visitor wanders
+      // into the victory day's frame (it did in v13l run7). MISTY's badge, not
+      // BROCK's: the Boulder badge is grey stone by its art and read as the
+      // old faded badge; the Cascade badge shows the colour art (k's 7b).
+      extern LifeDay gLifeDay; gLifeDay.flags |= LF_FIRST_VISIT;
+      lifeOnBattleEnd(true, 1, 0, false); shotAdvance(9000);
+      // on the glint: it shows for 400 ms of every 20 s (LIFE_GLINT_*)
+      shotAdvance((20000 - millis() % 20000 + 200) % 20000);
+    }
+    // v13n: BROCK's Boulder badge, the first one most kids win (proxy F2):
+    // the gate judges whether it reads faded on the grass
+    else if (!strcmp(screen, "life_victory_brock")) {
+      extern LifeDay gLifeDay; gLifeDay.flags |= LF_FIRST_VISIT;
+      lifeOnBattleEnd(true, 0, 0, false); shotAdvance(9000);
+      shotAdvance((20000 - millis() % 20000 + 200) % 20000);
+    }
+    // v13m: a victory day with a visitor asked in. v13n: none comes on a
+    // victory day (lifeVisitStart), so this is the badge with the lane its own
+    else if (!strcmp(screen, "life_victory_visit")) {
+      extern LifeDay gLifeDay; gLifeDay.flags |= LF_FIRST_VISIT;
+      lifeOnBattleEnd(true, 1, 0, false); shotAdvance(500);
+      lifeVisitStart(); shotAdvance(6000);
+    }
+    else if (!strcmp(screen, "life_nap")) { gNapUntil = millis() + 5000; shotAdvance(800); }
+    else if (!strcmp(screen, "life_shy")) {
+      pet.ivAtk = 5; pet.ivDef = 31; pet.ivSpe = 5; pet.ivHp = 5;
+      for (int i = 0; i < 5; i++) { onTap((int16_t)lifePetCX(), (int16_t)lifePetCY()); shotAdvance(100); }
+      shotAdvance(150);
+    }
+    else if (!strcmp(screen, "life_gift")) { lifeGiftStart(IT_POKEBALL); shotAdvance(140 + 180 + 1400 + 400); }
+    else if (!strcmp(screen, "life_gift_excl")) { lifeGiftStart(IT_POKEBALL); shotAdvance(140 + 180 + 300); }
+    else if (!strcmp(screen, "life_dream")) {
+      gDreamBerry = true; gDreamBerryCol = 0; lifeDreamBegin(); shotAdvance(700);
+    }
+    else if (!strcmp(screen, "life_anniv")) { lifeAnnivFire(7); shotAdvance(500); }
+    else if (!strcmp(screen, "life_yawn")) {
+      extern int g_emuBatPct; g_emuBatPct = 12;   // the yawn's own condition: under 15 %, not charging
+      lifeYawn(); shotAdvance(500);
+    }
+    else if (!strcmp(screen, "life_shimmer")) { gShimOn = true; gShimAt = millis() - 500; }
+  }
   else if (!strcmp(screen, "x_settle")) { shotAdvance(4000); }
+  // v13n: home with a streak running, so a frame shows the streak badge's
+  // clear row over the title plate (v13m_test 2 pins it in numbers)
+  else if (!strcmp(screen, "home_streak")) { pet.streak = 12; pet.bestStreak = 12; shotAdvance(4000); }
+  // v13q: on the charger: the big bolt and no number (the gauge reads high there)
+  else if (!strcmp(screen, "home_charging")) {
+    extern int g_emuBatPct; extern bool g_emuBatCharging;
+    g_emuBatPct = 87; g_emuBatCharging = true; shotAdvance(4000);
+  }
   // v12: the home screen in each painted scene, chosen the way the firmware
   // chooses it -- by the hour on the clock (08, 13, 18 and 22 h), not forced
   else if (!strncmp(screen, "home_", 5)) {
@@ -414,7 +613,6 @@ static void shotPrepare(const char *screen, int lvl, int iv, int dex) {
   else if (!strcmp(screen, "x_poops")) { pet.poops = 3; shotAdvance(4000); }
   else if (!strcmp(screen, "x_settime")) { clockOpen = true; clockEdit = true; }
   else if (!strcmp(screen, "x_speed")) { startSpeedGame(); shotAdvance(1500); }
-  else if (!strcmp(screen, "x_firstboot5")) { shotAdvance(5000); }
   else if (!strcmp(screen, "x_firstboot15")) { shotAdvance(15000); }
   else if (!strcmp(screen, "clock"))   clockOpen = true;
   else if (!strcmp(screen, "menu"))    menuOpen = true;
@@ -424,9 +622,55 @@ static void shotPrepare(const char *screen, int lvl, int iv, int dex) {
   else if (!strcmp(screen, "battle2")) { startBattle(9, 50); }
   else if (!strcmp(screen, "wild")) { startWildBattle(currentExploreRegion(), false); }
   else if (!strcmp(screen, "btlmenu")) { startTrainerBattle(3, false); }
-  else if (!strcmp(screen, "btlswitch")) { startTrainerBattle(3, false); btlMenu = 2; }
+  // v13g: RUN asks first -- btlmenu with RUN tapped (the run-away question)
+  else if (!strcmp(screen, "btlrunq")) {
+    void btlMenuCellRect(int i, int *x, int *y, int *w, int *h); void battleTap(int16_t x, int16_t y);
+    startTrainerBattle(3, false);
+    int x, y, w, h; btlMenuCellRect(3, &x, &y, &w, &h);
+    battleTap((int16_t)(x + w / 2), (int16_t)(y + h / 2));
+  }
+  else if (!strcmp(screen, "btlswitch")) {
+    // v13c: a full squad of six (the pet and five banked), one of them
+    // fainted, so every state of the switch sheet is in the frame
+    static const int fill[] = { 25, 149, 94, 143, 131 };
+    static const char *nk[] = { "SPARK", "", "SPOOK", "", "" };
+    for (int i = 0; i < 5; i++) {
+      PartyMon m;
+      m.dex = fill[i]; m.level = 40 + i * 7; m.shiny = false;
+      m.ivAtk = m.ivDef = m.ivSpe = m.ivHp = 25;
+      snprintf(m.nick, sizeof(m.nick), "%s", nk[i]);
+      party.replaceAt(i, m);
+    }
+    extern Combatant btlSquad[];
+    startTrainerBattle(3, false); btlSquad[4].hp = 0; btlMenu = 2;
+  }
   else if (!strcmp(screen, "btlmoves")) { startTrainerBattle(3, false); btlMenu = 1; }
   else if (!strcmp(screen, "btlbag")) { startTrainerBattle(3, false); btlMenu = 3; }
+  // v13e: the battle bag past four items. v13k: four a page, paged by the side
+  // tabs (no pager cell). Stocked the way GIVE does it, nine battle items.
+  else if (!strcmp(screen, "btlbagpager") || !strcmp(screen, "btlbagpager2")) {
+    uint8_t n = 0;
+    for (int k = 1; k < ITEM_COUNT && n < 9; k++)
+      if (itemUsableInBattle((ItemKey)k) && !bag.count((ItemKey)k)) { bag.add((ItemKey)k, 1); n++; }
+      else if (itemUsableInBattle((ItemKey)k)) n++;
+    // v13p: a wild fight -- a gym fight leaves the balls off its sheet, so it
+    // no longer pages (btlbag shows that one)
+    { bool startWildBattle(uint8_t region, bool hard); uint8_t currentExploreRegion();
+      startWildBattle(currentExploreRegion(), false); }
+    { extern uint8_t btlMsgCount; btlMsgCount = 0; } btlMenu = 3;   // past "A wild ... appeared!", straight to the sheet
+    // v13n: the last page (v13p: in a wild fight the balls are live there)
+    if (!strcmp(screen, "btlbagpager2")) { extern uint8_t btlBagPage; uint8_t btlBagPages(); btlBagPage = btlBagPages() - 1; }
+  }
+  // v13: the HP ramp in a frame -- yellow at ~40% (under a half), red at ~15%
+  // (under a quarter), both sides, bars settled (not mid-ease)
+  else if (!strcmp(screen, "btlhp40") || !strcmp(screen, "btlhp15")) {
+    extern uint16_t btlHpShown[2];
+    startTrainerBattle(3, false);
+    int pct = !strcmp(screen, "btlhp40") ? 40 : 15;
+    btlYou.hp = (uint16_t)(btlYou.maxHp * pct / 100); btlFoe.hp = (uint16_t)(btlFoe.maxHp * pct / 100);
+    if (!btlYou.hp) btlYou.hp = 1; if (!btlFoe.hp) btlFoe.hp = 1;
+    btlHpShown[0] = btlYou.hp; btlHpShown[1] = btlFoe.hp;
+  }
   else if (!strcmp(screen, "btlmsg")) {
     // a move chosen the way a finger chooses it, so the turn's messages queue
     int btlCellIndexAt(int16_t x, int16_t y);
@@ -437,11 +681,20 @@ static void shotPrepare(const char *screen, int lvl, int iv, int dex) {
         if (btlCellIndexAt((int16_t)x, (int16_t)y) == 0) { onTap((int16_t)x, (int16_t)y); done = true; }
   }
   else if (!strcmp(screen, "keyboard")) { void openKeyboardFor(uint8_t); openKeyboardFor(0); }
-  else if (!strcmp(screen, "battleanim")) {
+  // v13: one hit as three frames of its sequence (BTL_LUNGE_MS 300, contact
+  // at 150, BTL_HIT_MS 300 from contact): on the way in, the impact (white
+  // flash and burst), and the shake after it with the bar draining.
+  else if (!strcmp(screen, "battleanim") || !strcmp(screen, "battleanim_lunge") ||
+           !strcmp(screen, "battleanim_hit")) {
+    extern uint32_t btlHitFrom[2];
     startBattle(9, 50);
-    btlFoe.hp = btlFoe.maxHp / 3;      // bar mid-drain
-    btlLungeUntil[0] = millis() + 130; // you mid-lunge
-    btlHitUntil[1] = millis() + 300;   // foe flinching
+    if (millis() < 1000) shotAdvance(1000);       // the sequence reaches back in time
+    uint32_t now = millis();
+    int el = !strcmp(screen, "battleanim_lunge") ? 110 : !strcmp(screen, "battleanim_hit") ? 170 : 260;
+    if (el >= 260) btlFoe.hp = btlFoe.maxHp / 3;   // bar mid-drain
+    btlLungeUntil[0] = now + 300 - el;              // you lunging
+    btlHitFrom[1] = now + 150 - el;                 // the foe hit at contact
+    btlHitUntil[1] = btlHitFrom[1] + 300;
   }
   else if (!strcmp(screen, "explore")) exploreOpen = true;
   else if (!strcmp(screen, "mart")) { pet.wallet = 12345; pet.stepsTotal = 87654; martOpen = true; }
@@ -455,6 +708,26 @@ static void shotPrepare(const char *screen, int lvl, int iv, int dex) {
   }
   else if (!strcmp(screen, "gyms")) { gymOpen = true; }
   else if (!strcmp(screen, "gympick")) { gymOpen = true; gymPick = true; }
+  else if (!strcmp(screen, "dex_states") || !strcmp(screen, "dexseen_detail") ||
+           !strcmp(screen, "dexcaught_detail")) {
+    // v13i: Kanto's first page with all four Pokedex states side by side, set
+    // the way the game sets them (the setter chain, never raw bits) after
+    // clearing 1..9 so --dex does not decide the picture:
+    //   raised 1 7 . caught 2 6 . seen 3 5 9 . unseen 4 8
+    for (int d = 1; d <= 9; d++) {
+      uint8_t m = (uint8_t)~(1 << ((d - 1) & 7));
+      pet.dexReg[(d - 1) >> 3] &= m; pet.dexCaught[(d - 1) >> 3] &= m;
+      pet.dexSeen[(d - 1) >> 3] &= m; pet.dexShinyReg[(d - 1) >> 3] &= m;
+    }
+    pet.dbgHatchAs(1, false); pet.dbgHatchAs(7, false);
+    pet.markCaught(2); pet.markCaught(6);
+    pet.markSeen(3); pet.markSeen(5); pet.markSeen(9);
+    galleryOpen = true; galleryDirty = true; galleryRegion = 0; galleryPage = 0;
+    // the cards: VENUSAUR only seen; IVYSAUR caught, its evolution (VENUSAUR)
+    // not, so its line reads "???"
+    int16_t det = !strcmp(screen, "dexseen_detail") ? 3 : !strcmp(screen, "dexcaught_detail") ? 2 : 0;
+    if (det) { galleryDetail = det; galleryPmd.load(det, pet.isShinyRegistered(det)); }
+  }
   else if (!strcmp(screen, "dexpick")) {
     for (int d = 1; d <= 200; d++) pet.dbgHatchAs(d, false);
     galleryOpen = true; galleryPick = true;
@@ -473,7 +746,7 @@ static void shotPrepare(const char *screen, int lvl, int iv, int dex) {
   }
   else if (!strcmp(screen, "lanlost")) { lanOpen = true; lan.begin(true,"D"); lan.state = LINK_LOST; }
   else if (!strcmp(screen, "lanready") || !strcmp(screen, "lanbattle") ||
-           !strcmp(screen, "landone") || !strcmp(screen, "lanwait")) {
+           !strcmp(screen, "landone") || !strcmp(screen, "lanwait") || !strcmp(screen, "lanquit")) {
     // No radio here, so the pairing is faked at the point the radio would have
     // finished it: both squads present, state READY. Everything past this --
     // layout, the battle screen, the guest's restrictions -- is the real code.
@@ -514,6 +787,14 @@ static void shotPrepare(const char *screen, int lvl, int iv, int dex) {
       startLinkBattle();
       btlMyAct = LINK_ACT_MOVE(0);      // tapped, rival has not chosen yet
     }
+    else if (!strcmp(screen, "lanquit")) {
+      // waiting on the rival long enough for LEAVE, and LEAVE tapped: the
+      // forfeit question (red, cannot be taken back)
+      extern bool lanQuitConfirm;
+      startLinkBattle();
+      btlMyAct = LINK_ACT_MOVE(0);
+      lanQuitConfirm = true;
+    }
     else lanOpen = true;
   }
   else if (!strcmp(screen, "box")) {
@@ -531,6 +812,55 @@ static void shotPrepare(const char *screen, int lvl, int iv, int dex) {
     startTrainerBattle(2, true);
     btlNewBadge = true; btlWinUntil = 60000; pet.badgesHard = 0x07;
     btlTrainGain = 8; btlTrainWhich = 2;
+  }
+  // v13k (R5): the wild win and the catch on the one result template
+  else if (!strcmp(screen, "winwild") || !strcmp(screen, "wincatch")) {
+    startWildBattle(currentExploreRegion(), false);
+    btlOver = true; btlWon = true; btlWinUntil = 60000;
+    bool c = !strcmp(screen, "wincatch");
+    btlResKind = c ? 2 : 1; btlBallUsed = IT_GREATBALL;
+    wildDropN = 0;
+    wildDrops[wildDropN++] = IT_POTION; wildDrops[wildDropN++] = IT_POTION;
+    if (!c) wildDrops[wildDropN++] = IT_POKEBALL;
+  }
+  // v13k proxy-review shots: the frames the review could not see. Each one
+  // freezes the clock first, so a mid-animation frame is the same every time.
+  else if (!strcmp(screen, "boxdone") || !strcmp(screen, "partypick") || !strcmp(screen, "boxdeny")) {
+    extern uint32_t boxDoneUntil, boxShakeAt; void emuFreezeClock(bool on);
+    emuFreezeClock(true);
+    static const int f[] = { 6, 25, 149 };
+    int n = !strcmp(screen, "boxdeny") ? 1 : 3;
+    for (int i = 0; i < n; i++) { PartyMon m; m.dex = f[i]; m.level = 40 + i * 7;
+      m.ivAtk = m.ivDef = m.ivSpe = m.ivHp = 25; party.replaceAt(i, m); }
+    partyOpen = true;
+    if (!strcmp(screen, "boxdone")) boxDoneUntil = millis() + 1500;          // DONE, just after a trade
+    else if (!strcmp(screen, "partypick")) boxSwapFrom = 2;                  // the orange ring + SWAP
+    else {                                   // the last creature refused: the banner 10 ms into its shake (+6 px)
+      for (int i = 0; i < 8; i++) party.box[i] = PartyMon();
+      party.boxSave();
+      boxOpen = true; boxSwapFrom = 1;
+      boxShakeAt = (millis() - 10) | 1;
+    }
+  }
+  // (the return after a 5th-badge win draws the very frame gymsrows2 does --
+  // v13k_test asserts that page -- so it has no shot name of its own)
+  else if (!strcmp(screen, "gymsrows2") || !strcmp(screen, "gymgrow") || !strcmp(screen, "gymshrink")) {
+    void emuFreezeClock(bool on); void emuClockStep(uint32_t ms);
+    void onTap(int16_t x, int16_t y); void onSwipeV(int dir);
+    void choiceCellRect(int i, int *x, int *y, int *w, int *h);
+    emuFreezeClock(true);
+    int cx, cy, cw, ch; choiceCellRect(0, &cx, &cy, &cw, &ch);
+    if (!strcmp(screen, "gymsrows2")) {        // 5 Kanto badges: GYM opens on rows 6-8 (SABRINA first)
+      for (int i = 0; i < 5; i++) pet.winBadge(0, (uint8_t)i, false);
+      gymOpen = true; gymPick = true; gymRegion = 0; gymHard = false;
+      render(); onTap((int16_t)(cx + cw / 2), (int16_t)(cy + ch / 2)); render(); emuClockStep(400);
+    } else if (!strcmp(screen, "gymgrow")) {   // GYM tapped, 90 ms into the 300 ms grow (half grown)
+      gymOpen = true; gymPick = true; gymRegion = 0;
+      render(); onTap((int16_t)(cx + cw / 2), (int16_t)(cy + ch / 2)); render(); emuClockStep(90);
+    } else {                                   // BACK from the ladder, 90 ms into the shrink
+      gymOpen = true; gymPick = false; gymRegion = 0; gymPage = 0;
+      render(); onSwipeV(1); render(); emuClockStep(90);
+    }
   }
   else if (!strcmp(screen, "pmon")) {
     Pet t; t.dbgHatchAs(131,false); t.ivAtk=t.ivDef=t.ivSpe=t.ivHp=27;
@@ -550,6 +880,15 @@ static void shotPrepare(const char *screen, int lvl, int iv, int dex) {
     pickTrainer = 7; pickHard = false; pickPage = 0;
     pickDefault(6); pickOpen = true;
   }
+  else if (!strcmp(screen, "pick_types")) {
+    // v13o: the dots on the light types and the two-type creatures: NORMAL
+    // (143), ICE/FLYING (144), ELECTRIC (25), NORMAL/FLYING (18), ICE/PSYCHIC (124), GRASS/POISON (3)
+    static const int ft[]={143,144,25,18,124,3};
+    for(int i=0;i<6;i++){ PartyMon m; m.dex=ft[i]; m.level=40+i*6;
+      m.ivAtk=m.ivDef=m.ivSpe=m.ivHp=25; party.replaceAt(i,m); }
+    pickTrainer = 7; pickHard = false; pickPage = 0;
+    pickDefault(6); pickOpen = true;
+  }
   else if (!strcmp(screen, "gymshard")) { gymOpen = true; gymHard = true; pet.badgesHard = 0x03; }
   else if (!strcmp(screen, "speed")) { startSpeedGame(); }
   else if (!strcmp(screen, "avatars") || !strcmp(screen, "avpick")) {
@@ -561,8 +900,20 @@ static void shotPrepare(const char *screen, int lvl, int iv, int dex) {
   }
   // the player card as the save has it -- no rename -- for character shots:
   //   --shot playerme --console "AVATAR 3"
-  else if (!strcmp(screen, "playerme")) { pet.badges = 0xBF; pet.streak = 5; playerOpen = true; }
-  else if (!strcmp(screen, "player")) { pet.renameTrainer("DYLAN"); pet.badges = 0xBF; pet.badgesHard = 0x0A; pet.streak = 5; playerOpen = true; }
+  else if (!strcmp(screen, "playerme")) { pet.badges = 0xBF; pet.streak = 5; pet.bestStreak = 5; playerOpen = true; }
+  // v13d: a whole fixture -- best streak at least the current one, and a
+  // party behind the card's party line, so no figure on it contradicts another
+  else if (!strcmp(screen, "player")) {
+    pet.renameTrainer("DYLAN"); pet.badges = 0xBF; pet.badgesHard = 0x0A;
+    pet.streak = 5; pet.bestStreak = 9;
+    static const int fill[] = { 6, 25, 149 };
+    for (int i = 0; i < 3; i++) {
+      PartyMon m; m.dex = fill[i]; m.level = 40 + i * 7;
+      m.ivAtk = m.ivDef = m.ivSpe = m.ivHp = 25;
+      party.replaceAt(i, m);
+    }
+    playerOpen = true;
+  }
   else if (!strcmp(screen, "player2")) {
     pet.renameTrainer("DYLAN");
     pet.badgesX[0] = 0x3F; pet.badgesHardX[0] = 0x05;   // Johto
@@ -577,6 +928,45 @@ static void shotPrepare(const char *screen, int lvl, int iv, int dex) {
     pet.relearnFromLevel();
     pet.lastLearnLevel = 0;
     pet.checkLearnGates();
+    // v13d: nothing to learn at this level means no prompt -- refuse rather
+    // than photograph the main screen as "learn" (dex 25 at 12 did)
+    if (!pet.hasLearnOffer()) gShotRefused = "no move to learn at this level: no prompt to show";
+  }
+  else if (!strncmp(screen, "nav_alt_", 8)) {
+    // Nav shots (v13b's mock, the real UI since v13e's nav B): one rule, dots
+    // on the swipe ring and BACK inside. party and wild are reached the way a
+    // player would, by a swipe from home, with the slide over; midswipe is 60
+    // ms into that slide; sub is a region's dex grid (a BACK screen); hint is
+    // the first-boot peek, 500 ms in. The clock is frozen, so each one is the
+    // same every time. The names keep their v13b prefix so a diff against
+    // the mock's frames lines up.
+    extern bool gNavPeekDue;
+    void onSwipe(int dir); void emuFreezeClock(bool on); void emuClockStep(uint32_t ms);
+    const char *v = screen + 8;
+    if (!strcmp(v, "hint")) gNavPeekDue = true;
+    emuFreezeClock(true);
+    for (int i = 0; i < 2; i++) render();
+    if (!strcmp(v, "party")) { onSwipe(1); render(); emuClockStep(400); }
+    else if (!strcmp(v, "wild")) { onSwipe(-1); render(); emuClockStep(400); }
+    else if (!strcmp(v, "midswipe")) { onSwipe(1); render(); emuClockStep(60); }
+    else if (!strcmp(v, "hint")) { render(); emuClockStep(500); }
+    // v13g: an inside screen (the pet's card) after a refused sideways swipe:
+    // the bar hint at rest, 500 ms in (the nudge is over, the hand is up)
+    else if (!strcmp(v, "hintbar")) {
+      extern bool cardOpen;
+      cardOpen = true; render(); onSwipe(1); render(); emuClockStep(500);
+    }
+    // v13d: the other ring screens, each opened at its stop on the axis
+    // (uiTileGo, the tab's own path): ME 0, DEX 6, SHOP 4, GYMS 5
+    else if (!strcmp(v, "me") || !strcmp(v, "dex") || !strcmp(v, "shop") || !strcmp(v, "gyms")) {
+      void uiTileGo(int t);
+      int t = !strcmp(v, "me") ? 0 : !strcmp(v, "shop") ? 4 : !strcmp(v, "gyms") ? 5 : 6;
+      uiTileGo(t); render(); emuClockStep(400);
+    }
+    else if (!strcmp(v, "sub")) {
+      for (int d = 1; d <= 12; d++) pet.dbgHatchAs(d, false);
+      galleryOpen = true; galleryPick = false; galleryRegion = 0; galleryPage = 0; galleryDirty = true;
+    }
   }
   else if (!strcmp(screen, "party") || !strcmp(screen, "partyfull")) {
     partyOpen = true;
@@ -600,6 +990,10 @@ static bool gShotSaveBroken = false;
 
 static int shotMode(const char *screen, const char *out, int lvl, int iv, int dex) {
   shotPrepare(screen, lvl, iv, dex);
+  if (gShotRefused) {          // the state this name shows cannot be reached here
+    fprintf(stderr, "shot %s refused: %s\n", screen, gShotRefused);
+    return 3;
+  }
   if (gShotSaveBroken) { nvsFailWritesAfter(0); for (int i = 0; i < 3; i++) pet.saveNow(); }
   render();
   writePPM(out);
@@ -621,6 +1015,7 @@ int emuSfxCount(); int emuSfxAt(int i); void emuSfxClear();
 void uiGestureTap(int16_t x, int16_t y); void uiGestureSwipe(int dir);
 void uiGestureSwipeV(int dir); void uiGestureRim(int dir);
 void onSwipe(int dir); void onSwipeV(int dir); void onRim(int dir); bool uiNavHintShowing(); extern uint32_t gNavHintUntil;
+bool uiNavPulse(); void uiNavNudgeCancel(); bool uiBarHintShowing(); void uiBarHintDismiss();
 static unsigned long long fbHash() {
   const uint16_t *fb = gfx->buffer();
   unsigned long long h = 1469598103934665603ULL;
@@ -697,8 +1092,11 @@ static int tapAudit(const char *screen, int lvl, int iv, int dex) {
       // A refused back (a fight, the keyboard, the learn prompt) shows a
       // transient "Finish here first" hint. Report it separately and hide it
       // from the frame hash, so "did the screen change" still means the screen.
-      int hint = uiNavHintShowing() ? 1 : 0;
-      gNavHintUntil = 0;
+      // v13e (I2): a sideways swipe on an inside screen nudges it and pulses
+      // BACK -- the same kind of answer, reported and hidden the same way.
+      // v13g: the bar hint (the first refused sideways swipes) likewise
+      int hint = (uiNavHintShowing() || uiNavPulse() || uiBarHintShowing()) ? 1 : 0;
+      gNavHintUntil = 0; uiNavNudgeCancel(); uiBarHintDismiss();
       render();
       unsigned long long h = fbHash();
       char buf[160];

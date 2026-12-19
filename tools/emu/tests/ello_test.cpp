@@ -44,10 +44,17 @@ void uiConfirmRects(int *b1x, int *b2x, int *y, int *w, int *h);
 
 // The player's way to evolve: the red EVOLVE button on the main screen, then a
 // row of the evolve / keep-form dialog. The button's rect is asked of the
-// sketch: it moved (y 172 -> 410, below the creature) and a hard-coded centre
-// here would have tapped the creature instead.
+// sketch: it moved (y 172 -> 410 -> 360 -> above the creature's head, v13g)
+// and a hard-coded centre here would have tapped the creature instead.
 void uiEvolveButtonRect(int *x, int *y, int *w, int *h);
+// v13g: the pill is not live while an evolution plays or a celebration holds
+// its band (uiEvolvePillUp), so let the game clock run past both first.
+bool celebrating(); void emuFreezeClock(bool on); void emuClockStep(uint32_t ms); bool emuClockFrozen();
 static bool tapEvolveButton() {
+  bool was = emuClockFrozen();
+  emuFreezeClock(true);
+  while (pet.evolving() || celebrating()) emuClockStep(250);
+  emuFreezeClock(was);
   choiceKind = 0;
   int bx, by, bw, bh;
   uiEvolveButtonRect(&bx, &by, &bw, &bh);

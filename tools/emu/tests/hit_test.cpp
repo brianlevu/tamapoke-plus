@@ -47,7 +47,8 @@ void uiNavBackRect(int *x, int *y, int *w, int *h);
 void uiDoneChipRect(int *x, int *y, int *w, int *h);
 void uiSettingsRect(int id, int *x, int *y, int *w, int *h);
 void uiReleaseRects(uint8_t step, int *yesX, int *noX, int *y, int *w, int *h);
-void uiDifHitRect(bool explore, int *x0, int *y0, int *x1, int *y1);
+void uiDifHitRect(int *x0, int *y0, int *x1, int *y1);
+int wildCellAt(int16_t x, int16_t y); int8_t exploreRegionHit(int16_t x, int16_t y);
 int uiButtonHitR();
 int uiCareArcTop(int i);
 int uiHeaderNameBottom();
@@ -500,10 +501,25 @@ done:
     ck(backTop >= 360, "the BACK pill is at 6 o'clock");
     // the difficulty pills answer only near the pill, not across the panel
     int x0, y0, x1, y1;
-    uiDifHitRect(false, &x0, &y0, &x1, &y1);
+    uiDifHitRect(&x0, &y0, &x1, &y1);
     ck(x0 > 100 && x1 < 366, "the gym difficulty pill's hit area is the pill plus padding, not the full width");
-    uiDifHitRect(true, &x0, &y0, &x1, &y1);
-    ck(x0 > 100 && x1 < 366, "so is Explore's");
+    {   // v13e WILD: the EASY / HARD cells and the region arrows, measured off
+        // the functions the tap handler asks: each cell >= 94 x 94, no point
+        // answers to two controls, and none answers in the strip's band
+      int n[2] = { 0, 0 }, cx0[2] = { 466, 466 }, cx1[2] = { -1, -1 }, cy0[2] = { 466, 466 }, cy1[2] = { -1, -1 }, both = 0, low = 0;
+      for (int y = 0; y < 466; y++) for (int x = 0; x < 466; x++) {
+        int c = wildCellAt(x, y); bool a = exploreRegionHit(x, y) != 0;
+        if (c >= 0 && a) both++;
+        if (c >= 0 && y >= 380) low++;
+        if (c < 0) continue;
+        n[c]++; if (x < cx0[c]) cx0[c] = x; if (x > cx1[c]) cx1[c] = x; if (y < cy0[c]) cy0[c] = y; if (y > cy1[c]) cy1[c] = y;
+      }
+      char wm[200];
+      snprintf(wm, sizeof wm, "WILD cells: EASY %dx%d, HARD %dx%d (>= 94), %d px answer two controls, %d in the strip's band",
+               cx1[0] - cx0[0] + 1, cy1[0] - cy0[0] + 1, cx1[1] - cx0[1] + 1, cy1[1] - cy0[1] + 1, both, low);
+      ck(cx1[0] - cx0[0] + 1 >= 94 && cy1[0] - cy0[0] + 1 >= 94 && cx1[1] - cx0[1] + 1 >= 94 && cy1[1] - cy0[1] + 1 >= 94 &&
+         cx1[0] < cx0[1] && both == 0 && low == 0, wm);
+    }
   }
 
   printf("%s\n", bad?"FAILURES":"all good");

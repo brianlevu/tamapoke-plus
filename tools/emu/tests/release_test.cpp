@@ -50,6 +50,10 @@ static void ck(bool ok,const char*w){printf("%s  %s\n",ok?"PASS":"FAIL",w); if(!
 void partySlotPos(int i, int *cx, int *cy);
 static int SLOT_X(int i){ int x, y; partySlotPos(i, &x, &y); return x; }
 static int SLOT_Y(int i){ int x, y; partySlotPos(i, &x, &y); return y; }
+// v13k: the box is two shelves now, with its own slot rects (boxSlotRect)
+void boxSlotRect(int i, int *x, int *y, int *w, int *h);
+static int BOX_X(int i){ int x, y, w, h; boxSlotRect(i, &x, &y, &w, &h); return x + w / 2; }
+static int BOX_Y(int i){ int x, y, w, h; boxSlotRect(i, &x, &y, &w, &h); return y + h / 2; }
 bool monSheetBtn(int16_t,int16_t,bool);
 static int sheetX(bool left){ int x,y,w,h; uiSheetBtnRect(left,&x,&y,&w,&h); return x+w/2; }
 static int sheetY(){ int x,y,w,h; uiSheetBtnRect(true,&x,&y,&w,&h); return y+h/2; }
@@ -144,7 +148,7 @@ int main(){
     party.box[0]=mon(133,25,"EEVEE");
     party.boxSave();
     partyOpen=true; boxOpen=true;
-    boxTap(SLOT_X(0), SLOT_Y(0));
+    boxTap(BOX_X(0), BOX_Y(0));
     ck(boxDetail==1, "tapping a box slot opens its sheet");
     ck(party.count()==0, "rather than moving the creature on one tap");
 
@@ -167,7 +171,7 @@ int main(){
     party.box[0]=mon(143,40,"SNORLAX");
     party.boxSave();
     partyOpen=true; boxOpen=true;
-    boxTap(SLOT_X(0), SLOT_Y(0));
+    boxTap(BOX_X(0), BOX_Y(0));
     boxTap(SHEET_L_X, SHEET_BTN_Y);              // TO PARTY
     ck(party.count()==1 && party.slots[0].dex==143, "TO PARTY withdraws it");
     ck(party.boxCount()==0, "and the box slot is freed");

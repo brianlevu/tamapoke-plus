@@ -23,7 +23,11 @@
 #define SAVE_MAGIC3 'S'
 #define SAVE_VERSION 1
 #define SAVE_HDR 8
-#define SAVE_TRANSFER_MAX 4096  // shared EXPORT/IMPORT ceiling, including checkpoints
+// Shared EXPORT/IMPORT ceiling, including checkpoints. v13i raised it from 4096
+// to 6144: the SEEN and CAUGHT bitmaps (129 bytes each, in the player
+// checkpoint twice and in their legacy keys) took the export from about 3018
+// to about 3800 bytes, past save_test's three-quarter line. Raise, never trim.
+#define SAVE_TRANSFER_MAX 6144
 
 enum SaveKind : uint8_t {
   SK_U8 = 1, SK_I8, SK_BOOL, SK_U16, SK_I16, SK_U32, SK_BYTES, SK_STR,

@@ -1,4 +1,5 @@
-// The USB-Serial-JTAG controller's registers, for the link watchdog (usblink.h).
+// The USB-Serial-JTAG controller's registers, read for the link monitor
+// (usblink.h). READ-ONLY by design (v12g): nothing here drives the link.
 // usbhw.cpp is the board; tools/emu/host_impl.cpp stands in for it.
 #pragma once
 #include <stdint.h>
@@ -13,8 +14,3 @@ void usbHwSample(UsbLinkSample &s, bool vbus);
 uint32_t usbHwErrors();
 // What HWCDC's isPlugged() says right now (SOF seen in the last few ms).
 bool usbHwPlugged();
-// Drop every D+/D- pull (the host sees an unplug). full: reset the controller
-// block first, keeping the interrupts HWCDC enabled.
-void usbHwPullOff(bool full);
-// Hand the pulls back to the controller, as HWCDC::begin() sets them.
-void usbHwPullOn();

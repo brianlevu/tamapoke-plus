@@ -41,10 +41,11 @@
 #include "audio.h"
 #include "usblink.h"
 #include "usbhw.h"
+#include "life.h"     // v13l: more life (pure rules; the drawing is in the sketch)
 
 // Version del firmware. Subir este numero en cada release (y manifest.json para
 // el instalador web). Se muestra en la pantalla de ajustes y por serie al arrancar.
-#define FW_VERSION "3.31"
+#define FW_VERSION "3.48"
 
 Arduino_DataBus *bus = new Arduino_ESP32QSPI(
   LCD_CS, LCD_SCLK, LCD_SDIO0, LCD_SDIO1, LCD_SDIO2, LCD_SDIO3);
@@ -169,7 +170,27 @@ struct PetFit {
 // the first frame.
 struct PetBox { int16_t x = 0, y = 0, w = 0, h = 0; };
 PetBox gPetBox;    // where the creature was last drawn: inPetZone() and the heart
+bool gTemperShown = false;   // v13l: the idle choice on screen is one the temperament changed
 static PetBox gPmdInk;   // the inked extent of the last drawPmdAtScale()
+// v13l: the last creature frame drawn (drawPmdAtScale, or a hop in place), so
+// the evolution shimmer can glow round exactly what is on the glass
+struct PmdLastFrame { const uint8_t *fr = nullptr; int w = 0, h = 0, x0 = 0, y0 = 0, s = 0; };
+PmdLastFrame gPmdLast;
+int gLifeHopMax = 0;          // v13l: the highest a pet's in-place hop lifted its feet (tests)
+int gLifeHopGround = 0;       // v13l: frames mid-hop that stood on the ground (tests; must stay 0)
+int gLifeHopArt = 0, gLifeHopIdle = 0;   // v13l: hop frames drawn from the HOP art / the lifted idle (tests)
+bool gLifeHopDrawn = false;   // v13l: this frame's creature is a lifted hop frame (tests)
+int16_t gWildForceDex = 0;   // v13l: the visitor's species, for the one fight it starts
+LifeRng gLifeRng;            // v13l: its own generator, so random() draws what it always drew
+uint32_t gNapUntil = 0;      // v13l: a lazy creature's short nap
+// What surfaced, for the time-warp test and the LIFE console line. Counted
+// where it is DRAWN, so a behaviour that decided to happen but never reached
+// the glass does not count.
+enum : uint8_t {
+  LB_VISIT = 0, LB_EMOTE, LB_BERRY, LB_LOOK, LB_VICTORY, LB_TEMPER, LB_GIFT,
+  LB_DREAM, LB_ANNIV, LB_YAWN, LB_SHIMMER, LB_COUNT
+};
+uint32_t gLifeSeen[LB_COUNT] = { 0 };
 bool gPetSkip = false;   // tests: render the frame without the creature
 // static, and declared here: their signatures name PetFit, which a generated
 // prototype at the top of the emulator's build could not see
@@ -202,10 +223,12 @@ int16_t regionDexAt(uint8_t r, uint16_t i) {   // 0 when i is past the page
   uint16_t span = REGIONS[r].hi - REGIONS[r].lo + 1;
   return i < span ? (int16_t)(REGIONS[r].lo + i) : (int16_t)(DEX_CUSTOM_LO + (i - span));
 }
+// v13i: a region's CAUGHT count -- the number its chooser row and its grid's
+// title show. (The name is older than the three dex levels.)
 uint16_t regionDexRegistered(uint8_t r) {
-  uint16_t n = pet.registeredCountIn(REGIONS[r].lo, REGIONS[r].hi);
+  uint16_t n = pet.caughtCountIn(REGIONS[r].lo, REGIONS[r].hi);
   if (r == DEX_CUSTOM_REGION && DEX_CUSTOM_LO <= DEX_COUNT)
-    n += pet.registeredCountIn(DEX_CUSTOM_LO, DEX_COUNT);
+    n += pet.caughtCountIn(DEX_CUSTOM_LO, DEX_COUNT);
   return n;
 }
 #define GAL_SPAN (regionDexSize(galleryRegion % GAL_REGIONS))
@@ -229,8 +252,8 @@ enum : uint8_t { KB_PET = 0, KB_TRAINER };
 uint8_t kbTarget = KB_PET;          // teclado para renombrar al bicho
 char nameBuf[12] = "";
 uint8_t nameLen = 0;
-#define CARD_PAGES 4   // profile, stats, moves, progress -- medals moved to
-                       // the player card, where the totals already live
+#define CARD_PAGES 3   // info (profile + progress, D6 v13e), stats, moves --
+                       // medals moved to the player card, where the totals live
 uint8_t cardPage = 0;         // 0 perfil, 1 stats+medallas
 // Menu overlay: opened by tapping the pet's name on the main screen. The
 // horizontal swipe is already taken by the Pokedex (it pages through 10 pages
@@ -266,6 +289,8 @@ bool boxOpen = false;
 uint8_t boxPage = 0;
 uint8_t boxSwapFrom = 0;   // party slot + 1, armed from the party side
 uint8_t boxSel = 0;        // box slot + 1, armed from the box side
+uint32_t boxShakeAt = 0;   // v13k F3: when a refused deposit started the banner's shake
+uint32_t boxDoneUntil = 0; // v13k: the green DONE banner after a swap, until then
 // The box gets the same detail sheet the party has. Tapping a box slot used to
 // yank the creature into the party immediately, which is a surprising amount to
 // happen from one tap -- and left nowhere to put a RELEASE button.
@@ -298,8 +323,39 @@ char partyBannerName[14] = "";
 // floor outright. The slots' inner edge is 62 px from the ring centre, so it
 // can grow to 47 without touching them.
 #define PSLOT_HUB_R 47
+#define PSLOT_SPR_W 56      // D7: the creature's box in a slot, 2x where it fits
+#define PSLOT_SPR_H 40
+#define PSLOT_SPR_DY (-16)  // its centre, above the slot's middle (Lv. sits under it)
 #define PSLOT_PROMPT_Y 68
 #define PSLOT_PROMPT_TOP 32   // a 2-line size-2 prompt in place of the title
+// NAVSYS 3 (v13k, Brian 02:45 + 02:55): the party stays the RING; the box is
+// "S" -- two soft blue shelves, three creatures standing on each, no cells and
+// no outlines (only the R1 tabs are stroked). Shape AND colour differ from the
+// party, so a child tells them apart without reading (R2). Each slot answers
+// over an 84 x 104 rect on the 3 x 2 grid of sprite centres (the proxy fix:
+// with no cells the targets are invisible, so they are generous and shared).
+#define BOXS_COL0 146          // column centres 146 / 233 / 320 (87 px pitch, x 100..366 lane)
+#define BOXS_PITCH 87
+#define BOXS_FOOT0 204         // the line each row stands on
+#define BOXS_FOOT1 322
+#define BOXS_HIT_W 84
+#define BOXS_HIT_H 104         // foot - 80 .. foot + 24: sprite, Lv and the shelf lip
+#define BOXS_HIT_UP 80
+#define BOXS_SHELF_X 100       // a shelf: x 100..366, foot - 12 .. foot + 32, radius 22
+#define BOXS_SHELF_W 267
+#define BOXS_SHELF_UP 12
+#define BOXS_SHELF_H 45
+#define BOXS_SHELF_R 22
+#define BOXS_CELL 72           // the sprite's cell (drawThumbCell): long side 64, feet on the foot line
+#define BOX_BLUE C565(176, 204, 238)   // the box's colour (proxy: deeper than the mock's 200,220,240)
+#define BOX_DOT C565(112, 146, 190)    // an empty slot's dot on the shelf (3.0:1 on it would be a mark; 2:1 is a hint)
+// The SWAP / DONE banner over the ring and the shelves: the creature being
+// carried, so the mode shows on every step (R2/R4: the job looks different).
+#define SWAPB_X 140
+#define SWAPB_Y 24
+#define SWAPB_W 186
+#define SWAPB_H 44
+#define DONE_BANNER_MS 1500
 
 bool clockOpen = false;       // SETTINGS (it began as the set-time screen, hence the name)
 bool clockEdit = false;       // ...and its time editor, one level deeper
@@ -388,12 +444,41 @@ void panelOff();
 // ~1000 lines above it.
 int uiTileIndex();
 void uiTileGo(int i);
+static bool uiNavRing();
+extern bool gNavPeekDue;                 // nav B: peek at the next screen once (set at the starter pick)
+static bool uiTileCovered();
+bool uiNavBackShown();
+void uiNavNudge(int dir);
+int fitStep(int n, int room); int fitInk(int n, int step); void printFit(const char *s, int x, int y, int step);
+int uiDexCountW(); int drawDexCount(int x, int y, uint16_t ink);
+void uiNavSlideStart(int from, int dir);
 void onRim(int dir);
 uint8_t uiRimPages();
 uint8_t uiRimPage();
 bool uiOnRimBar(int16_t x, int16_t y);
 float uiRimAngle(int16_t x, int16_t y);
 void uiDrawRimBar();
+bool uiPageTabsShown();   // v13k R1: the screens that page with the side tabs
+int uiPageTabAt(int16_t x, int16_t y);   // v13k R1: -1 / +1 for a side tab, else 0
+int uiPagerTabAt(int16_t x, int16_t y);
+uint8_t uiPagerPages();
+void uiDrawRimPageTabs();
+bool uiTabPos(int *pos, int *n); const char *uiTabPageText(); const char *uiTabBarName(const char *word);   // v13p
+void exploreRegionPos(uint8_t region, int *pos, int *n);
+int uiGreetTopRow();      // v13m: the head's highest row while it greets
+int pmdFrameRise(const PmdAct &a, uint8_t fi);
+float lifeVisitStopX();   // where the visitor stops (v13n: no victory-day room any more)
+void uiPickTickCenter(int x, int y, int *cx, int *cy);
+void uiPickDotCenter(int x, int y, int k, int *cx, int *cy, int *r); int16_t uiPickCellDex(int i);
+int uiPlateRowInset(int w, int h, int yy); void uiBatteryPlateRect(int *x, int *y, int *w, int *h);   // v13p
+int lifeVictoryRingR(); int uiHomeTrayTop();
+void sceneExtendToStrip(int i); int sceneExtSrcRow(int k); int sceneExtAlpha(int k, int n);
+void uiPlateTextRect(int x, int y, int n, int sz, int *px, int *py, int *pw, int *ph); void uiCareLabelPlateRect(int i, int *x, int *y, int *w, int *h);
+int lifeVisitorLift(); void lifeVisitorInkDrawn(int *x, int *y, int *w, int *h);
+int uiHygLabelFade(); int lifeVisitLabelGap();   // v13p2
+#define TYPE_DOT_R 7      // v13p: every type dot (moves page, battle cells, picker)
+#define TYPE_DOT_RING 2   // its ink ring
+bool btlBagSheetUp();     // v13k R1: the battle bag is on the panel (its sheet and tabs)
 void uiChrome();
 uint8_t learnableList(uint8_t *out, uint8_t max);
 uint8_t pickCandidates();
@@ -405,7 +490,12 @@ int uiConfirmHit(int x, int y);
 void uiScrim();
 bool uiConfirmUp();
 struct PmdMon;
+struct PmdAct;
 void drawPmdActMR(PmdMon &m, uint8_t actId, int cx, int groundY, uint32_t t, bool loop, bool sil, uint8_t maxS, int minTop, int rLim);
+void drawPmdActS(PmdMon &m, uint8_t actId, int cx, int groundY, uint32_t t, bool loop, bool sil, uint8_t s, int rLim);
+uint8_t btlScaleFor(const PmdMon &m, uint8_t actId, uint8_t who);
+int pmdIdleTopRow(const PmdMon &m);
+uint8_t pmdFrameAt(const PmdAct &a, uint32_t t, bool loop);
 void drawThumbR(const uint8_t *b, int x, int y, int s, bool sil, int rLim);
 void uiGlassFit(const uint8_t *px, int w, int h, int x0, int y0, int s, int rLim, int *dx, int *dy);
 void drawDialog(const char *q, const char *sub1, const char *sub2, uint16_t subCol,
@@ -461,6 +551,13 @@ bool btlOver = false;
 bool btlWon = false;
 bool btlNewBadge = false;
 uint32_t btlWinUntil = 0;   // the win screen is up
+// v13k (NAVSYS 6 = A, R5): the win screen is THE result screen -- one template
+// for a gym win, a wild win and a catch. Which one it is showing:
+#define RES_GYM 0
+#define RES_WILD 1
+#define RES_CATCH 2
+uint8_t btlResKind = RES_GYM;
+uint8_t btlBallUsed = 0;    // the ball a catch was made with (an ItemKey)
 // A trainer fight is a run of 1v1s: both sides queue their squad and the next
 // one steps up when the current one faints. This is the whole difficulty curve
 // -- no gating, just attrition, so one strong creature sweeps Brock and dies
@@ -555,17 +652,32 @@ uint8_t btlMyAct = 0;        // host: our own action, latched until theirs lands
 #define NAV_BACK_DH 44
 #define NAV_BACK_DY 388
 #define NAV_HINT_MS 1600
+#define NAV_ANIM_FRAME_MS 30         // nav B: the frame period while a slide, nudge or peek runs
 // Content that must not sit under a side tab stays inside x 100..366: the
 // tabs' hit areas end at 94 and start at 372, and 6 px keeps a gap.
 #define NAV_CONTENT_X0 (NAV_TAB_W + 6)
 #define NAV_CONTENT_X1 (466 - NAV_TAB_W - 6)
 #define NAV_CONTENT_HALF (CX - NAV_CONTENT_X0)
+// The region chooser's cell (renderRegionPick, and WILD's region, v13k).
+#define RPICK_X NAV_CONTENT_X0                       // between the side tabs (v11)
+#define RPICK_W (NAV_CONTENT_X1 - NAV_CONTENT_X0)
+#define RPICK_H 62
 
 // The LAN battle button on the gym region chooser.
 #define LANBTN_W 190
 #define LANBTN_H UI_TAP_MIN
 #define LANBTN_X (233 - LANBTN_W / 2)
 #define LANBTN_Y 320   // above the BACK pill's hit area (y 372)
+// v13k (NAVSYS 4c, Brian 03:30 "show two options, gym or link as default...
+// swap to existing element instead of load a new screen"): the gym tile opens
+// on TWO big equal buttons, GYM and LINK (R3), and the one you tap grows into
+// its page in place (CHOICE_GROW_MS). The LINK page's HOST / JOIN are the same
+// two cells at the same place, so the page looks like where you came from.
+#define CHOICE_W 180
+#define CHOICE_H 75
+#define CHOICE_Y 186
+#define CHOICE_GAP 10
+#define CHOICE_GROW_MS 300
 
 // The BOX button is the hub in the middle of the party ring now (PSLOT_HUB_R),
 // so it has no rectangle of its own any more.
@@ -599,10 +711,13 @@ uint8_t btlMyAct = 0;        // host: our own action, latched until theirs lands
 // wider than before, not narrower.
 #define PDET_BTN_Y 316   // ends at 364, above the BACK pill (y 372; v11)
 #define PDET_BTN_H 48
-#define PDET_L_X 70
-#define PDET_L_W 180
-#define PDET_R_X 260       // RELEASE is size 2 now; FREILASSEN is 120 px
-#define PDET_R_W 136
+// v13: the buttons are pills now (ends of radius 24), and FR's ELEVER
+// CELUI-CI (179 px) had already overrun the 180 px box; both widened to the
+// glass's chord at y 364 (x 45..421)
+#define PDET_L_X 52
+#define PDET_L_W 206
+#define PDET_R_X 268       // RELEASE is size 2 now; FREILASSEN is 120 px
+#define PDET_R_W 144
 static_assert(PDET_L_X < 233 && 233 < PDET_L_X + PDET_L_W,
               "the panel centre must land on the sheet's PRIMARY button, not between the two");
 static_assert(PDET_R_X > PDET_L_X + PDET_L_W + 8,
@@ -626,6 +741,10 @@ bool btlLinkHost = false;
 // lanIsWaiting()), so this is not a host/guest split.
 #define LAN_QUIT_AFTER_MS 30000
 bool lanQuitConfirm = false;
+static bool btlLeaveAskedInWait = false;   // v13g: the confirm came from the link wait
+static uint32_t btlChangedAt = 0;          // v13g: the battle tap guard (BTL_TAP_GUARD_MS)
+static bool btlChangedSet = false;
+static void btlDrawLeaveConfirm();
 uint32_t lanWaitSince = 0;   // 0 = not currently waiting on the rival
 
 // True whenever this device has done everything it can for the current turn
@@ -664,9 +783,15 @@ bool lanWantHost = true;   // which button opened the picker
 uint16_t squadMask = 0xFFFF;   // everything, until the player says otherwise
 uint8_t pickPage = 0;
 #define PICK_PER_PAGE 6
-#define PICK_CELL_W 150
+// v13k R1 (Brian 2026-12-15 "Redesign now"): two columns of 128 px BETWEEN the
+// side tabs (x 100..366, NAV_CONTENT_*), so the picker pages with the same
+// tabs as the box. They were 150 px from x 78 and the tabs would have covered
+// 22 px of the outer cells. Still 6 a page (HGSS's party screen is 2 x 3), so
+// a live pet plus a full party stays 2 pages, as before.
+#define PICK_GAP 10
+#define PICK_CELL_W ((NAV_CONTENT_X1 - NAV_CONTENT_X0 - PICK_GAP) / 2)   // 128
 #define PICK_CELL_H 74
-#define PICK_X(i) (78 + ((i) % 2) * (PICK_CELL_W + 10))
+#define PICK_X(i) (NAV_CONTENT_X0 + ((i) % 2) * (PICK_CELL_W + PICK_GAP))
 #define PICK_Y(i) (86 + ((i) / 2) * (PICK_CELL_H + 6))
 // FIGHT, centred above the BACK pill's hit area (y 372+). Its own BACK button
 // went: the pill at 6 o'clock is the one way out of every screen (v11). The page
@@ -685,6 +810,9 @@ uint8_t playerPage = 0;
 uint8_t uiPlayerMedalsPage() { return GYM_REGIONS; }   // the player card's last page
 #define playerBadgeRegion (playerPage % GYM_REGIONS)
 uint8_t gymPage = 0;
+// v13k F1: the ladder opens on the page of the first leader still to beat
+// (all beaten: the first page). Needs gymRegion and gymHard set first.
+uint8_t gymNextPage();
 #define GYM_ROWS 5
 #define GYM_ROW_Y(i) (118 + (i) * 50)   // 118: a dead band under the difficulty pill
 #define GYM_ROW_H 44
@@ -704,25 +832,30 @@ uint8_t btlFoeAt = 0;
 bool exploreOpen = false;
 bool exploreHard = false;
 uint8_t exploreRegion = 0xFF;
-#define EXPLORE_REGION_X NAV_CONTENT_X0    // between the side tabs (v11)
-// v11: everything moved up and in, so nothing sits under a side tab
-// (x < 94, x > 372 in y 186..280) or under the BACK pill (y >= 372). The
-// decorative ball above the region box went to make the room.
-#define EXPLORE_REGION_Y 100
-#define EXPLORE_REGION_W (NAV_CONTENT_X1 - NAV_CONTENT_X0)
-#define EXPLORE_REGION_H UI_TAP_FINGER
-#define EXPLORE_REGION_ARROW_W UI_TAP_FINGER   // 94 + 94 of 266: the name sits over the middle 78
-#define EXPLORE_DIF_Y 204
-#define EXPLORE_DIF_H UI_TAP_MIN
-#define EXPLORE_BTN_X NAV_CONTENT_X0
-#define EXPLORE_BTN_Y 270
-#define EXPLORE_BTN_W (NAV_CONTENT_X1 - NAV_CONTENT_X0)
-#define EXPLORE_BTN_H 64
-#define EXPLORE_BTN_PAD 15   // vertical only: 64 + 30 = UI_TAP_FINGER
+// WILD (v13e, WILD_final): a region card with the region's three starters
+// and its name, a round arrow either side, and two battle-menu cells under it
+// -- green EASY (one star) and red HARD (three stars). Each cell STARTS the
+// fight; there is no difficulty toggle and no GO. The cells are the battle
+// menu's own (BTLM_TOP_W x BTLM_H, fill, 28 px icon over a bold word), so a
+// child meets the same button in the wild as in a fight.
+// v13k (NAVSYS 2 = B, Brian 02:42): the region's three starters on top, the
+// region ITSELF between the R1 side tabs in the middle (the Pokedex chooser's
+// region cell: name and caught count), EASY/HARD at the bottom. The round
+// arrow discs were a second paging control; the side tabs are the one (R1).
+#define WILD_STARTER_CY 116                // the starters' centre line
+#define WILD_STARTER_PITCH 92
+#define WILD_STARTER_W 84                  // each one's cell (drawThumbCell: long side 72)
+#define WILD_STARTER_H 80
+#define WILD_REGION_Y (CY - RPICK_H / 2)   // the region cell, centred on the tabs
+#define WILD_CELL_Y 290
+#define WILD_CELL_HIT_Y0 286               // hit areas: y 286..379 (94 tall), above the strip's
+#define WILD_CELL_HIT_Y1 379               //   band (380), split at x 233; where the tabs' hit
+                                           //   rects reach down (to y 288, x < 100 / > 365) they win
 bool bagOpen = false;
 uint8_t bagPage = 0;
 #define BAG_PER_PAGE 5
 #define BAG_ROW_Y(i) (112 + (i) * 58)
+#define ITEM_DISC_R 17    // an item picture's disc (drawItemIcon); the bag rows use it too
 
 // ---------------------------------------------------------------------------
 // The Poke Mart. Between EXPLORE and GYM on the tile axis: walk to earn,
@@ -762,6 +895,75 @@ bool wildCaught = false;
 ItemKey wildDrops[4] = { ITEM_NONE, ITEM_NONE, ITEM_NONE, ITEM_NONE };
 uint8_t wildDropN = 0;
 uint8_t btlBagPage = 0;
+// The battle bag's pages (v13d). btlBagPage was only ever set to 0, so a
+// fifth battle item was unreachable -- the switch grid's old `i < 4` again.
+// v13k R1 (Brian: "Redesign now"): four items a page, paged by the side tabs
+// like every other paged screen; the "1/3 >" pager cell is gone. ONE function
+// says what is in a cell, and both the draw and the tap ask it.
+#define BTLBAG_NONE (-1)
+#define BTLBAG_PER_PAGE 4
+// v13p: what the sheet shows -- usable in battle AND live in THIS fight. A
+// gym or trainer fight leaves the Poke Balls off entirely; a wild one keeps them.
+uint8_t btlBagUsable() {
+  uint8_t c = 0, n = bag.distinctCount();
+  for (uint8_t i = 0; i < n; i++) if (itemUsableInBattle(bag.keyAt(i)) && btlBagLive(bag.keyAt(i))) c++;
+  return c;
+}
+uint8_t btlBagPages() {
+  uint8_t n = btlBagUsable();
+  return n <= BTLBAG_PER_PAGE ? 1 : (uint8_t)((n + BTLBAG_PER_PAGE - 1) / BTLBAG_PER_PAGE);
+}
+// In a trainer or gym fight the Poke Balls cannot be thrown. v13m greyed them
+// and sorted them last; v13p leaves them off the sheet. The draw, the tap's
+// deny and btlBagUsable() all ask this one.
+bool btlBagLive(int k) { return !itemIsBall((ItemKey)k) || btlWild; }   // int: proto.h sits above items.h
+int btlBagCellItem(int cell) {
+  int want = btlBagPage * BTLBAG_PER_PAGE + cell, seen = 0;
+  uint8_t d = bag.distinctCount();
+  for (uint8_t i = 0; i < d; i++) {
+    ItemKey k = bag.keyAt(i);
+    if (!itemUsableInBattle(k) || !btlBagLive(k)) continue;
+    if (seen++ == want) return (int)k;
+  }
+  return BTLBAG_NONE;
+}
+// The bag is a SHEET over your side (v13k), as the switch screen is: the foe
+// stays in view above it, your plate (and its HP numbers, what a potion is
+// for) sits on the sheet's top, centred and clear of the tabs, and the items
+// are a 2 x 2 grid between the tabs (x 100..366) -- HGSS's battle bag, a grid
+// of items paged left and right. Each cell is the item's picture with its
+// count under it, and the name beside them.
+#define BTLBAG_SHEET_Y 150     // the switch sheet's top: under the foe's floor (y 139)
+#define BTLBAG_PLATE_Y 156
+#define BTLBAG_GAP 8
+#define BTLBAG_CELL_W ((NAV_CONTENT_X1 - NAV_CONTENT_X0 - BTLBAG_GAP) / 2)   // 129
+#define BTLBAG_CELL_H 72
+#define BTLBAG_Y0 230
+#define BTLBAG_X(i) (NAV_CONTENT_X0 + ((i) % 2) * (BTLBAG_CELL_W + BTLBAG_GAP))
+#define BTLBAG_Y(i) (BTLBAG_Y0 + ((i) / 2) * (BTLBAG_CELL_H + BTLBAG_GAP))
+// v13p2 (gate M5): a card alone in its row (one item, or the third of three)
+// sits centred on the sheet, not in the left column beside an empty slot.
+static bool btlBagLoneInRow(int i) {
+  return (i % 2) == 0 && btlBagCellItem(i) != BTLBAG_NONE && btlBagCellItem(i + 1) == BTLBAG_NONE;
+}
+void btlBagCellRect(int i, int *x, int *y, int *w, int *h) {
+  *x = btlBagLoneInRow(i) ? (NAV_CONTENT_X0 + NAV_CONTENT_X1 - BTLBAG_CELL_W) / 2 : BTLBAG_X(i);
+  *y = BTLBAG_Y(i); *w = BTLBAG_CELL_W; *h = BTLBAG_CELL_H;
+}
+// Which cell a point is on, or -1. The gaps split down the middle and the
+// bottom row keeps 6 px under it, as the move grid's do; nothing reaches the
+// tabs (x < 100, x >= 366) or the BACK strip (y 406).
+int btlBagCellAt(int16_t x, int16_t y) {
+  if (x < NAV_CONTENT_X0 || x >= NAV_CONTENT_X1) return -1;
+  const int midX = BTLBAG_X(1) - BTLBAG_GAP / 2, midY = BTLBAG_Y(2) - BTLBAG_GAP / 2;
+  if (y < BTLBAG_Y0 - BTLBAG_GAP / 2 || y > BTLBAG_Y(2) + BTLBAG_CELL_H - 1 + 6) return -1;
+  int row = y < midY ? 0 : 2;
+  if (btlBagLoneInRow(row)) {   // v13p2: the centred card answers its own span (and half a gap)
+    int cx, cy, cw, ch; btlBagCellRect(row, &cx, &cy, &cw, &ch);
+    return (x >= cx - BTLBAG_GAP / 2 && x < cx + cw + BTLBAG_GAP / 2) ? row : -1;
+  }
+  return row + (x < midX ? 0 : 1);
+}
 
 // Animation. Deliberately built on the thumbnails the screen already draws
 // rather than on PmdMon: three PmdMon blobs are live already, and the battle
@@ -787,12 +989,33 @@ int8_t btlSwapWho = -1;        // 0 = your side, 1 = the foe's, -1 = nothing due
 #define BTL_ENTER_MS 420
 // battle menu: 0 = FIGHT/POKEMON, 1 = the moves, 2 = the switch list
 uint8_t btlMenu = 0;
-#define BTL_LUNGE_MS 260
-#define BTL_HIT_MS 420
+// v13: one hit reads as a sequence -- the attacker lunges 24 px out and back
+// (eased), the target flashes white twice and shakes 4 px from the moment of
+// contact (half the lunge), a burst marks the contact point, then the bar
+// drains. 300 + 300 ms, then the drain.
+#define BTL_LUNGE_MS 300
+#define BTL_LUNGE_PX 24
+#define BTL_HIT_MS 300
+#define BTL_BURST_MS 200
+uint32_t btlHitFrom[2] = { 0, 0 };     // when the flinch starts (0: at once)
+bool btlFaintPend[2] = { false, false };   // fainted; sinks when its line shows
 char btlMsg[6][40];
 uint8_t btlMsgCount = 0;   // queued lines; a tap shows the next
+// v13: the HP each line is about, taken when it was said, and when the line on
+// screen appeared. The bars drain toward the CURRENT line's figures, and only
+// once it has been up BTL_DRAIN_DELAY_MS: "X used Y" reads first, then the bar
+// moves -- the whole turn's damage used to drain under the first line.
+uint16_t btlMsgHp[6][2];
+uint32_t btlMsgAt = 0;
+// ...and the animation each line plays when it reaches the screen (v13): the
+// second attack of a turn used to play under the first one's text, both at
+// once. Bits 0-1 the side that lunges + 1, 2-3 the side hit + 1, 4-5 the side
+// that faints + 1. btlSayAnim is the tag for the NEXT line said.
+uint8_t btlMsgAnim[6];
+uint8_t btlSayAnim = 0;
+#define BTL_ANIM(lunge, hit, faint) (uint8_t)(((lunge) + 1) | (((hit) + 1) << 2) | (((faint) + 1) << 4))
+#define BTL_DRAIN_DELAY_MS 450
 #define BTL_CELL_W 160
-#define BTL_FOE_TY 82   // the foe's HP plate text row
 #define BTL_CELL_H 54
 #define BTL_GRID_X 69
 #define BTL_GRID_Y 270
@@ -843,6 +1066,72 @@ int btlCellIndexAt(int16_t x, int16_t y);
 static inline bool btlCellHit(int i, int16_t x, int16_t y) {
   return x >= BTL_HIT_X0(i) && x <= BTL_HIT_X1(i) &&
          y >= BTL_HIT_Y0(i) && y <= BTL_HIT_Y1(i);
+}
+// A cell's drawn rectangle, for tests that read what is drawn in it.
+void btlCellRect(int i, int *x, int *y, int *w, int *h) {
+  *x = BTL_CELL_X(i); *y = BTL_CELL_Y(i); *w = BTL_CELL_W; *h = BTL_CELL_H;
+}
+// v13c: the switch screen holds the whole squad. It drew and answered only
+// cells 0-3 of the 2x2 grid while a squad holds six, so the 5th and 6th were
+// unreachable mid-fight. Now three rows of the same cells (BTL_CELL_W x H,
+// 8 px apart, the same 4 px split of each gap and 6 px under the bottom row)
+// on a sheet that rises over your side of the field -- FireRed's party
+// screen, kept on the glass with the foe still in view above it. The bottom
+// row ends at y 366 (outer corners inside r 221) and its hit band at 372,
+// clear of BACK's hit area from y 396. Your own side (floor, creature,
+// plate) is not drawn under the sheet: the cells carry its name and HP, and a
+// creature sliced by the sheet's edge read as a glitch.
+#define BTL_SW_SLOTS TRAINER_TEAM_MAX                   // 6
+#define BTL_SW_Y0 188
+#define BTL_SW_SHEET_Y 150     // the sheet's top edge: under the foe's floor (y 139)
+#define BTL_SW_ROWS ((BTL_SW_SLOTS + 1) / 2)
+#define BTL_SW_Y(i) (BTL_SW_Y0 + ((i) / 2) * (BTL_CELL_H + 8))
+void btlSwitchCellRect(int i, int *x, int *y, int *w, int *h) {
+  *x = BTL_CELL_X(i); *y = BTL_SW_Y(i); *w = BTL_CELL_W; *h = BTL_CELL_H;
+}
+// Which switch cell a point falls in, or -1: render, tap and tests all ask
+// this one function. Cells tile their gaps, as the 2x2 grid's do.
+int btlSwitchIndexAt(int16_t x, int16_t y) {
+  for (int i = 0; i < BTL_SW_SLOTS; i++) {
+    bool last = i / 2 == BTL_SW_ROWS - 1;
+    if (x >= BTL_HIT_X0(i) && x <= BTL_HIT_X1(i) &&
+        y >= BTL_SW_Y(i) - BTL_HIT_PAD &&
+        y <= BTL_SW_Y(i) + BTL_CELL_H - 1 + (last ? BTL_HIT_BOTTOM : BTL_HIT_PAD)) return i;
+  }
+  return -1;
+}
+// v13: the battle's first menu -- FIGHT, BAG, PARTY, RUN -- gets its own
+// bigger geometry (the move, bag and switch grids keep BTL_CELL_*, and their
+// BACK pill stays where it is). Two rows following the circle: the top row is
+// wide, the bottom row narrows to stay on the glass (every corner inside r 229).
+// Each cell is a colour, a 28 px icon and a bold size-2 word, so a child who
+// cannot read yet tells FIGHT from RUN by colour and picture. The bottom row
+// ends at y 418, its outer corners at r 221 (it reached y 434 before).
+#define BTLM_TOP_Y 258
+#define BTLM_BOT_Y 342
+#define BTLM_H 76
+#define BTLM_ICON 28
+#define BTLM_TOP_X0 47
+#define BTLM_TOP_W 182
+#define BTLM_BOT_X0 112
+#define BTLM_BOT_W 117
+#define BTLM_GAP 8
+void btlMenuCellRect(int i, int *x, int *y, int *w, int *h) {
+  bool top = i < 2;
+  *w = top ? BTLM_TOP_W : BTLM_BOT_W;
+  *x = (i % 2) ? 233 + BTLM_GAP / 2 : 233 - BTLM_GAP / 2 - *w;
+  *y = top ? BTLM_TOP_Y : BTLM_BOT_Y;
+  *h = BTLM_H;
+}
+// The hit areas tile the whole lower panel: split at x 233 and at y 338 (the
+// middle of the gap between the rows), the top row from y 244, the bottom row
+// down to the bezel. Each is >= 94 px tall and
+// >= 125 px wide where a finger can reach it.
+#define BTLM_HIT_Y0 244
+#define BTLM_HIT_MID 338
+int btlMenuIndexAt(int16_t x, int16_t y) {
+  if (y < BTLM_HIT_Y0 || y > 465 || x < 0 || x > 465) return -1;
+  return (y < BTLM_HIT_MID ? 0 : 2) + (x < 233 ? 0 : 1);
 }
 #define TRAIN_X 73
 #define TRAIN_Y 96
@@ -916,7 +1205,7 @@ void uiArc(int cx, int cy, int r, int a0, int a1, int w, uint16_t col) {
 // touch that starts on it (uiOnRimBar), not anywhere past a radius -- a swipe
 // that merely started near the edge used to page the Mart instead of leaving it.
 #define RIM_BAR_A0 112
-#define RIM_BAR_A1 152
+#define RIM_BAR_A1 138   // v13e: ends above the nav strip (y 406); it ran to 152, under it
 #define RIM_GRAB_R 186   // a touch this far out, on the bar's angles, grabs it
 #define RIM_GRAB_SLACK 10   // degrees either side of the bar that still grab it
 #define RIM_HOLD_R 160   // a grabbed drag that comes further in than this lets go
@@ -936,6 +1225,9 @@ void gymRowRect(int i, int *x, int *y, int *w, int *h) {
 }
 
 static const uint16_t INK_K = 0x18C4;  // spriteColor('k')
+uint16_t gPmdSilCol = INK_K;   // a silhouette's colour; the battle's hit flash sets white
+uint16_t gPmdAtSilCol = INK_K; // drawPmdAtScale()'s silhouette; the dex card sets slate for unseen (v13i)
+int gPmdPostDx = 0;            // added AFTER the glass fit: the battle's shake (+-4)
 
 // botones de icono siguiendo el arco inferior de la pantalla redonda
 // (los exteriores van mas altos para no salirse del circulo)
@@ -975,6 +1267,7 @@ Btn buttons[BTN_COUNT] = {
 // grid and the egg pill already do. At a 94 px pitch the four hit discs are
 // exactly tangent: no overlap to make a tap ambiguous, no gap to swallow one.
 #define BTN_HALF 36
+#define BTN_ICON_S 3   // the 16 px icon map's scale inside the tile
 #define BTN_HIT 47
 
 // grietas del huevo (pixeles 'k' sobre el sprite)
@@ -1009,29 +1302,45 @@ static bool starterRegionDone = false;
 #define STARTER_ROW_Y 110
 #define STARTER_ROW_H 70
 #define STARTER_ROW_GAP 8
-// boton-CTA de evolucion (centrado, mitad de pantalla)
-// Below the creature AND the care row, in the band the tile-axis label and the
-// page dots use (both stand down while the button shows). At y 172 it covered
-// the creature's head -- the one moment the player most wants to see it. The
-// glass is only ~150 px wide this low, so the width is fixed and the label
-// drops to size 2 when a language's word does not fit at 3.
-#define EVO_BTN_W 150
-#define EVO_BTN_H 44
-#define EVO_BTN_X (CX - EVO_BTN_W / 2)
-#define EVO_BTN_Y 410
+// boton-CTA de evolucion
+// v13g: ABOVE the creature's head, in the status line's place (the line stands
+// down while it shows, as it does for a celebration). Where it has been:
+//   y 172 (v12)  over the creature's head -- the one moment worth watching it
+//   y 410 (v13e) on the nav strip, hiding its name and dots
+//   y 360 (v13f) above the strip, with the care row shrunk to 52 px tiles:
+//                LIGHT and BATH were left 48 px tall, half a fingertip
+// Here nothing else moves. The band between the title's plate (ends y 76) and
+// the highest any creature is drawn (PET_TOP_MIN, 112) is the pill's: the
+// GRAPHIC sits wholly inside it, so it can never cover a creature. The HIT
+// area is wider than the graphic and runs down to the top of THIS creature's
+// tallest home pose (uiEvolveHitBottom), so a tap on the creature pets it --
+// except where that would leave the pill under the 44 px hard floor
+// (EVO_HIT_MIN_H): a creature that fills to y 112 (WARTORTLE) gives its top
+// 9 rows to EVOLVE while the pill shows, and is petted lower on its body.
+// Size 2 type: the title stays the only size-3 line.
+#define EVO_PILL_W 150             // the drawn pill
+#define EVO_PILL_H 30
+#define EVO_PILL_X (CX - EVO_PILL_W / 2)
+#define EVO_PILL_Y 81              // 81..110: 4 px under the title plate, 1 over PET_TOP_MIN
+#define EVO_HIT_W 220              // the hit area: x 123..342, on the glass (half-chord 173 at y 77)
+#define EVO_HIT_X (CX - EVO_HIT_W / 2)
+#define EVO_HIT_Y 77               // the row under the title plate: the title still opens the menu
+#define EVO_HIT_MIN_H UI_TAP_MIN   // v13g: never shorter than the hard floor, even over a tall creature's head
 // boton-CTA de despedida (mas ancho: lleva el nombre + frase)
 #define FAR_BTN_W 408
 #define FAR_BTN_H 58
 #define FAR_BTN_X (CX - FAR_BTN_W / 2)
 #define FAR_BTN_Y 176
 
-// The food popup. It had its rectangle written out twice -- once where it is
-// drawn and once in the tap handler -- which is the shape that drifts the
-// moment either moves, and it had to move: the home row grew up into it.
-#define FEED_MENU_X 101
-#define FEED_MENU_Y 236
-#define FEED_MENU_W 264
-#define FEED_MENU_H 64
+// The food choice (v13d): the four foods take the care row's own four tiles,
+// in place, while it is open. It used to be a floating white tray over the
+// pet's belly that hid the HOME label; now nothing covers the pet, and the
+// food is where the apple button just was. Drawn and hit through buttons[]
+// (uiCareButtonAt), so the tiles and the taps cannot drift apart.
+// v13r (option B): the FEED tile is a bowl of berries, and tile 0 of the
+// choice is the red berry itself -- the tile you tapped turns into a food.
+static const char *const *const FEED_ICONS[BTN_COUNT] = {
+  SPR_ICON_BERRY_R, SPR_ICON_BERRY_B, SPR_ICON_BERRY_G, SPR_ICON_CANDY };
 // el CST9217 avisa por el pin INT cuando hay datos tactiles; lo usamos para no
 // leer el bus I2C mientras el chip esta dormido (esa lectura se colgaba ~1s)
 volatile bool gTouchIrq = false;
@@ -1068,6 +1377,10 @@ void IRAM_ATTR touchIsr() {
 uint32_t lastRender = 0;
 // proteccion del AMOLED: atenuado por inactividad
 uint32_t lastInteract = 0;
+// v13j: the last TOUCH (or a hand bringing the screen back). Unlike lastInteract
+// it is not moved by the console or by the creature's own visible events: it is
+// what Pet::nightIdleMs measures ("has anyone been here?").
+uint32_t gLastTouchMs = 0;
 uint8_t dimStage = 0;        // 0 awake, 1 dimmed (DIM1_MS), 2 nearly off (DIM2_MS)
 // Idle time before the panel dims, then drops to near-black. They were 90 s and
 // 5 min; the panel is the biggest single draw on the board (a cream screen is
@@ -1097,6 +1410,14 @@ const char *gScreenOffWhy = "pwr";   // "pwr" or "auto", for HEALTH while off
 const char *gScreenOnWhy = "boot";
 uint32_t gWakesPwr = 0, gWakesTouch = 0, gWakesCmd = 0;
 uint32_t autoOffHeldAt = 0;          // the last time a screen held the timer off
+// DEVPOWER ON|OFF (v13e): a dev switch that holds every AUTOMATIC power save
+// off -- the idle dim (updateBrightness), auto-off (autoOffAllowed) and so the
+// screen-off CPU drop and panel sleep that only auto-off reaches unasked -- so
+// the USB serial link stays up on a desk. RAM only: never in NVS or the save,
+// and setup() clears it, so every boot is OFF and a board in a child's hands
+// always sleeps. PWR and the SLEEP command still turn the screen off: those
+// are asked for. STATS and HEALTH (powerReport, so the heartbeat too) print it.
+bool gDevPower = false;
 
 // The CPU clock in each state. Drawing a 466x466 frame wants the full 240 MHz;
 // with the screen off nothing is drawn, and the loop only polls the pedometer
@@ -1105,67 +1426,17 @@ uint32_t autoOffHeldAt = 0;          // the last time a screen held the timer of
 #define CPU_MHZ_AWAKE 240
 #define CPU_MHZ_SCREEN_OFF 80
 
-// The USB link watchdog (v12f; usblink.h has the why). gUsbLink is the logic;
-// usbhw.cpp touches the controller. The heal counts also live in RTC memory, so
-// they survive the chip reset a host can trigger by opening the port, and the
-// next HEALTH can still say a heal happened. Only a power cycle clears them.
+// The USB link monitor (v12g; usblink.h has the why). Passive: it reads the
+// controller (usbhw.cpp) and never drives the link. When the link dies it
+// stores a death record in NVS, in its OWN namespace -- never the save's.
+// The functions are below renderReport(), next to powerReport(), because the
+// record reads the render and screen state declared further down.
 UsbLink gUsbLink;
-#define USBHEAL_MAGIC 0x05B4EA17
-RTC_NOINIT_ATTR uint32_t gUsbHealMagic;
-RTC_NOINIT_ATTR uint32_t gUsbHealRtc[USBLINK_WHY_COUNT];
+#define USBDEATH_NS "usbdeath"
+UsbDeathRec gUsbDeathPrev[2], gUsbDeathNow[2];  // [0] death, [1] alive
+bool gUsbDeathPrevOk[2], gUsbDeathNowOk[2];     // prev: found at boot; now: taken this boot
+uint32_t gUsbDeathSkipped = 0;                  // records not stored (NVS low, or refused)
 
-void usbLinkSetup() {
-  usbLinkInit(gUsbLink, millis());
-  if (gUsbHealMagic != USBHEAL_MAGIC) {
-    for (int i = 0; i < USBLINK_WHY_COUNT; i++) gUsbHealRtc[i] = 0;
-    gUsbHealMagic = USBHEAL_MAGIC;
-  }
-  bool any = false;
-  for (int i = 0; i < USBLINK_WHY_COUNT; i++) {
-    gUsbLink.heals[i] = gUsbHealRtc[i];
-    if (gUsbHealRtc[i]) any = true;
-  }
-  if (any)
-    Serial.printf("usb: heals since power-on nosof=%lu wake=%lu stall=%lu cmd=%lu\n",
-                  (unsigned long)gUsbHealRtc[USBLINK_WHY_NOSOF], (unsigned long)gUsbHealRtc[USBLINK_WHY_WAKE],
-                  (unsigned long)gUsbHealRtc[USBLINK_WHY_STALL], (unsigned long)gUsbHealRtc[USBLINK_WHY_CMD]);
-}
-
-// Every loop pass: a few register reads, and nothing at all happens on battery.
-void usbLinkPoll() {
-  UsbLinkSample s;
-  usbHwSample(s, usbPresent());
-  uint8_t a = usbLinkTick(gUsbLink, s, millis());
-  if (a == USBLINK_PULL_OFF || a == USBLINK_PULL_OFF_FULL) {
-    for (int i = 0; i < USBLINK_WHY_COUNT; i++) gUsbHealRtc[i] = gUsbLink.heals[i];
-    usbHwPullOff(a == USBLINK_PULL_OFF_FULL);
-  } else if (a == USBLINK_PULL_ON) {
-    usbHwPullOn();
-    // lands in the TX buffer and reaches whoever opens the port next
-    Serial.printf("usb: re-enumerated (why=%s)\n", usbLinkWhyName(gUsbLink.lastWhy));
-  }
-}
-
-// The usb line, for HEALTH, the heartbeat, SLEEP and WAKE (it rides powerReport).
-// sof/tok/rx: ms since the frame number moved, since the host last polled our
-// IN endpoint, and since the last console line. ep1: the IN FIFO's write/read
-// addresses. err: latched bus errors. heal: re-enumerations since power-on.
-void usbReport() {
-  uint32_t now = millis();
-  const UsbLink &u = gUsbLink;
-  auto ago = [now](uint32_t t) { return (unsigned long)((int32_t)(now - t) < 0 ? 0 : now - t); };
-  unsigned long n = 0;
-  for (int i = 0; i < USBLINK_WHY_COUNT; i++) n += u.heals[i];
-  char last[24] = "-";
-  if (u.lastWhy < USBLINK_WHY_COUNT)
-    snprintf(last, sizeof last, "%s@%lus", usbLinkWhyName(u.lastWhy), (unsigned long)(u.lastAtMs / 1000));
-  Serial.printf("usb vbus=%d plug=%d sof=%lums tok=%lums rx=%lums ep1=%u/%u err=%lu heal=%lu nosof=%lu wake=%lu stall=%lu cmd=%lu last=%s%s\n",
-                usbPresent() ? 1 : 0, usbHwPlugged() ? 1 : 0, ago(u.lastSofMs), ago(u.lastTokMs),
-                ago(u.lastRxMs), (unsigned)u.lastWr, (unsigned)u.lastRd, (unsigned long)usbHwErrors(), n,
-                (unsigned long)u.heals[USBLINK_WHY_NOSOF], (unsigned long)u.heals[USBLINK_WHY_WAKE],
-                (unsigned long)u.heals[USBLINK_WHY_STALL], (unsigned long)u.heals[USBLINK_WHY_CMD],
-                last, u.off ? " off" : "");
-}
 bool swallowGesture = false; // el toque que despierta no acciona nada
 uint32_t holdStart = 0;     // pulsacion larga sobre el bicho
 uint8_t choiceKind = 0;     // dialogo de decision: 0 ninguno, 1 evolucion, 2 despedida
@@ -1182,8 +1453,10 @@ bool rimMoved = false;
 float rimA0 = 0;
 int rimSteps = 0;
 
-// A factory reset has emptied NVS and we are waiting to restart into a new game.
-// Nothing may write the in-RAM creature back over it in the meantime.
+// NVS has just been replaced -- emptied by WIPE, or overwritten by an IMPORT --
+// and we are waiting to restart into it. Nothing may write the in-RAM creature
+// back over it in the meantime. Every path that rewrites NVS and then restarts
+// must set it (those two are all of them: grep ESP.restart).
 bool saveInhibited = false;
 
 // Flush a pending save because power is about to go away: the PWR key on its way
@@ -1206,7 +1479,23 @@ void flushBeforePowerLoss(const char *why) {
 
 static bool serialWriteBounded(const char *p, int len);   // defined with TOUCHLOG; EXPORT uses it too
 
+// The save's load at boot, in one place so a test runs exactly what setup()
+// does. v13i: CAUGHT means "ever in your party or box", so whatever is banked
+// now is caught -- the migration for a save from before the three dex levels.
+// Here, not in Pet::begin(): the party is not Pet's. v13q: and it is WRITTEN
+// at once. It used to ride pendingSave, which flushes only when the panel
+// dims, so a board read back over serial (EXPORT) before that -- or switched
+// off first -- kept a creature in the box with its Pokedex entry unmarked
+// (Bom's BOXADD Charizard, 2026-12-15 23:04). Idempotent: no change, no write.
+void bootLoadSave() {
+  party.begin();
+  bag.begin();
+  pet.begin();
+  if (pet.dexAbsorbOwned(party)) pet.saveNow();
+}
+
 void setup() {
+  gDevPower = false;   // DEVPOWER is never carried across a boot (RAM only)
   petSfx = uiSfx;   // the creature's cues join the one-sound-per-gesture rule
   Serial.setRxBufferSize(8192);  // la transferencia a SD llega en bloques de 2 KB
   Serial.begin(115200);
@@ -1220,7 +1509,7 @@ void setup() {
   Serial.setTxTimeoutMs(0);
   Serial.printf("TamaPoke fw v%s\n", FW_VERSION);
   bootReport();   // why the last run ended, and what it was doing
-  usbLinkSetup(); // and whether the USB link had to be healed since power-on
+  usbLinkSetup(); // and the USB death record an earlier run left, if any
   loadLang();  // idioma guardado (ES por defecto)
   Wire.begin(IIC_SDA, IIC_SCL);
   // CST9217 (tactil), AXP2101 (PMU) y PCF85063 (RTC) comparten este bus I2C.
@@ -1263,9 +1552,7 @@ void setup() {
   pinMode(TP_INT, INPUT_PULLUP);
   attachInterrupt(digitalPinToInterrupt(TP_INT), touchIsr, FALLING);
 
-  party.begin();
-  bag.begin();
-  pet.begin();
+  bootLoadSave();
   sdBegin();
   thumbs.load();
 
@@ -1279,8 +1566,10 @@ void setup() {
     rtcSetEpoch(1767225600UL);  // RTC virgen: semilla (la hora absoluta da igual,
     e = rtcEpoch();             // solo importan las diferencias)
     Serial.println("RTC has no time: seeded, no offline progression this time");
-  }
+    pet.clockUnset = true;      // v13h: a seeded hour means nothing -- no bedtime
+  }                             // until somebody sets the clock (setClock clears it)
   pet.syncClock(e);
+  pet.lookedAt();               // switching it on in the morning is the first look
 
   audioBegin();  // ES8311 + I2S + amplificador (suena un jingle de arranque)
 
@@ -1296,6 +1585,7 @@ void setup() {
   esp_register_shutdown_handler([]() { flushBeforePowerLoss("shutdown"); });
 
   lastInteract = millis();
+  gLastTouchMs = lastInteract;
 }
 
 // carga/descarga el sprite de SD cuando cambia la especie
@@ -1489,7 +1779,9 @@ static void ftSend(const uint16_t *fb, int x, int y, int w, int h) {
   gFlushPx += (uint32_t)w * h;
   gFlushWins++;
 }
+void uiNavCompose();
 void tpFlush() {
+  uiNavCompose();   // nav B: the slide, the nudge and the peek
   uint16_t *fb = gfx->getFramebuffer();
   if (!fb) return;
   if (!ftReady) ftInit();
@@ -1594,7 +1886,14 @@ void audioReport() {
 
 void loop() {
   uint32_t now = millis();
+  // v13h: bedtime waits for an action in progress (the pet adds eating and
+  // evolving itself). A dialog counts: it is a question the kid is answering.
+  pet.bedtimeHold = gameOpen || sackOpen || spdOpen || battleOpen || bathUntil || choiceKind;
+  pet.nightIdleMs = msSince(now, gLastTouchMs);   // v13j: see NIGHT_IDLE_BED_MS
   pet.update(now);
+  // the good morning IS the greeting, with the name (v13l: a dream of the day
+  // before comes first, 2.5 s still in bed, when there is one)
+  if (pet.goodMorning && !lifeDreamBegin()) uiMorning();
 
   // The link is pumped here rather than from the LAN screen, because it has to
   // keep running through the battle too: linkNowPoll() drains what the radio
@@ -1618,8 +1917,11 @@ void loop() {
   wasRunReady = runReady;
 
   handleTouch();
-  handleSerial();
+  lifeTick(now);   // v13l: visitors, gifts, the berry ask, the yawn, anniversaries
+  // The link is sampled BEFORE the console runs, so a HEALTH read in this
+  // pass reports this pass's clocks rather than the ones from before setup().
   usbLinkPoll();
+  handleSerial();
   ensureMon();
 
   // A sprite pack can arrive long after the card was mounted: the web installer
@@ -1680,7 +1982,11 @@ void loop() {
   // savePending() regardless, so this can never delay a normal save -- it
   // only throttles retrying a save that is still failing. See its comment in
   // pet.h; without it, this ran on every single loop iteration while dimmed.
-  if (pet.savePending() && pet.retryDue() && (screenOff || dimStage >= 1 || pet.sleeping)) {
+  // DEVPOWER holds the dim off, so the flush keeps the moment it would have
+  // dimmed (DIM1_MS idle) instead of waiting for a sleep that never comes.
+  bool idleFlush = screenOff || dimStage >= 1 || pet.sleeping ||
+                   (gDevPower && dimStageFor(msSince(now, lastInteract)) >= 1);
+  if (pet.savePending() && pet.retryDue() && idleFlush) {
     pet.flushSave();
   }
 
@@ -1733,6 +2039,7 @@ void loop() {
   // (dimStage 2, brightness 8) it redraws twice a second -- the creature is
   // still visibly alive, at a fifth of the work.
   uint32_t frameMs = (gameOpen || sackOpen || spdOpen) ? 85 : (dimStage >= 2 ? 500 : 100);
+  if (uiNavAnimating() && frameMs > NAV_ANIM_FRAME_MS) frameMs = NAV_ANIM_FRAME_MS;   // nav B: ~5 frames a slide
   if (!screenOff && now - lastRender >= frameMs) {
     lastRender = now;
     uint32_t t0 = micros();
@@ -1763,7 +2070,7 @@ void updateBrightness(uint32_t now) {
     lastInteract = now;
   }
   uint32_t idle = msSince(now, lastInteract);
-  dimStage = dimStageFor(idle);
+  dimStage = gDevPower ? 0 : dimStageFor(idle);   // DEVPOWER ON: no idle dim
   uint8_t target = pet.sleeping ? 25 : (usbPresent() ? 180 : 145);
   if (dimStage == 1) target = pet.sleeping ? 10 : 60;
   else if (dimStage == 2) target = 8;
@@ -1787,8 +2094,10 @@ void updateBrightness(uint32_t now) {
 // why the screen went off ("pwr" or "auto") for HEALTH. Both are this one body.
 void screenPowerWhy(bool off, const char *why) {
   if (off == screenOff) return;
+  uint32_t away = msSince(millis(), lastInteract);   // how long nobody touched it
   screenOff = off;
   pet.setScreenOff(off);
+  lifeOnScreen(!off);   // v13l: a visitor never survives a screen-off
   if (off) {
     gScreenOffWhy = why;
     updateBrightness(millis());   // screenOff is set, so this is brightness 0
@@ -1802,11 +2111,9 @@ void screenPowerWhy(bool off, const char *why) {
     setCpuFrequencyMhz(CPU_MHZ_AWAKE);
     panelWake();
     lastInteract = millis();
+    if (strcmp(why, "cmd")) gLastTouchMs = lastInteract;   // a hand, not the console
     updateBrightness(lastInteract);   // straight back to the awake level
-    // On USB power with nobody on the port for a minute, re-plug the link: if
-    // it died quietly, the owner waking the screen to check is what brings it
-    // back (usbLinkOnWake). A console WAKE never does: its line was just read.
-    usbLinkOnWake(gUsbLink, usbPresent(), millis());
+    uiWakeGreet(away);                // v13h: the creature reacts first
   }
 }
 void screenPower(bool off) { screenPowerWhy(off, "pwr"); }
@@ -1881,6 +2188,7 @@ bool uiDialogOpen() {
 }
 
 bool autoOffAllowed() {
+  if (gDevPower) return false;   // DEVPOWER ON: the dev's serial link stays up
   return autoOffScreen(uiCurrentScreen()) && !uiDialogOpen() && !linkNowUp();
 }
 
@@ -1897,6 +2205,133 @@ void autoOffTick(uint32_t now) {
   if (idle >= AUTO_OFF_MS) screenPowerWhy(true, "auto");
 }
 
+// ---- The USB link monitor (see the globals beside gUsbLink) ----
+
+void usbDeathReport();
+
+void usbLinkSetup() {
+  usbLinkInit(gUsbLink);
+  gUsbDeathPrevOk[0] = gUsbDeathPrevOk[1] = gUsbDeathNowOk[0] = gUsbDeathNowOk[1] = false;
+  gUsbDeathSkipped = 0;
+  // Read-only: a board that never lost its link has no "usbdeath" namespace,
+  // and this does not create one.
+  Preferences p;
+  if (p.begin(USBDEATH_NS, true)) {
+    const char *key[2] = { "d", "a" };
+    for (int i = 0; i < 2; i++) {
+      size_t n = p.getBytesLength(key[i]);
+      gUsbDeathPrevOk[i] = n == sizeof(UsbDeathRec) &&
+                           p.getBytes(key[i], &gUsbDeathPrev[i], sizeof(UsbDeathRec)) == n &&
+                           usbDeathValid(gUsbDeathPrev[i], n);
+    }
+    p.end();
+  }
+  // "a" is removed whenever "d" is written, so a leftover one belongs to an
+  // older death; the matching dead_at is the second check.
+  if (gUsbDeathPrevOk[1] && (!gUsbDeathPrevOk[0] || gUsbDeathPrev[1].deadAtMs != gUsbDeathPrev[0].deadAtMs))
+    gUsbDeathPrevOk[1] = false;
+  if (gUsbDeathPrevOk[0]) usbDeathReport();
+}
+
+// What the board is doing right now, for the record usbLinkTick() asked for.
+static void usbDeathStore(uint8_t kind) {
+  const UsbLink &u = gUsbLink;
+  uint32_t now = millis();
+  UsbDeathRec r;
+  memset(&r, 0, sizeof r);
+  r.magic = USBDEATH_MAGIC;
+  r.version = USBDEATH_VERSION;
+  r.kind = kind;
+  r.upMs = now;
+  r.deadAtMs = u.storedDeathAtMs;
+  r.sofAgoMs = usbLinkAgo(now, u.lastSofMs);
+  r.tokAgoMs = usbLinkAgo(now, u.lastTokMs);
+  r.rxAgoMs = usbLinkAgo(now, u.lastRxMs);
+  r.heap = ESP.getFreeHeap();
+  r.usbErr = usbHwErrors();
+  r.plugFlaps = u.plugFlaps;
+  r.renderAvgUs = gRenderMain.n ? gRenderMain.sumUs / gRenderMain.n : 0;
+  r.renderMaxUs = gRenderMain.maxUs;
+  r.loops = u.loopsSinceDeath;
+  r.deaths = u.deaths;
+  r.cpuMhz = (uint16_t)getCpuFrequencyMhz();
+  r.screen = uiCurrentScreen();
+  r.scrOff = screenOff;
+  r.dim = dimStage;
+  r.flushFull = gFlushPartialOff;
+  r.ep1Wr = u.lastWr;
+  r.ep1Rd = u.lastRd;
+  r.plug = u.lastPlug;
+  r.vbus = usbPresent();
+  r.sofBack = u.sofBackSinceDeath;
+  int i = kind == USBDEATH_DEATH ? 0 : 1;
+  gUsbDeathNow[i] = r;
+  gUsbDeathNowOk[i] = true;
+  // Never the write that fills the partition the save lives in: below the
+  // same threshold nvsReport() warns at, the record stays in RAM only.
+  bool ok = false;
+  if (!nvsLowOnSpace()) {
+    Preferences p;
+    if (p.begin(USBDEATH_NS, false)) {
+      ok = p.putBytes(i ? "a" : "d", &r, sizeof r) == sizeof r;
+      if (ok && !i) p.remove("a");   // the old alive record belongs to an older death
+      p.end();
+    }
+  }
+  if (!ok) gUsbDeathSkipped++;
+  // Lands in the TX buffer; the link is probably dead, and setTxTimeoutMs(0)
+  // means this never waits for it.
+  Serial.printf("usb: %s record %s\n", i ? "alive" : "death", ok ? "stored" : "NOT stored");
+}
+
+// Every loop pass: a few register reads. The NVS write happens at most twice
+// a boot, and never on battery or without a host that sent SOF.
+void usbLinkPoll() {
+  UsbLinkSample s;
+  usbHwSample(s, usbPresent());
+  uint8_t rec = usbLinkTick(gUsbLink, s, millis());
+  if (rec == USBLINK_REC_DEATH) usbDeathStore(USBDEATH_DEATH);
+  else if (rec == USBLINK_REC_ALIVE) usbDeathStore(USBDEATH_ALIVE);
+}
+
+// The usb line, for HEALTH, the heartbeat, SLEEP and WAKE (it rides powerReport).
+// sof/tok/rx: ms since the frame number moved, since the host last polled our
+// IN endpoint, and since the last console line. ep1: the IN FIFO's write/read
+// addresses. err: latched bus errors. flaps: isPlugged() changes. deaths: SOF
+// losses this boot.
+void usbReport() {
+  uint32_t now = millis();
+  const UsbLink &u = gUsbLink;
+  Serial.printf("usb vbus=%d plug=%d sof=%lums tok=%lums rx=%lums ep1=%u/%u err=%lu flaps=%lu dead=%d deaths=%lu\n",
+                usbPresent() ? 1 : 0, usbHwPlugged() ? 1 : 0,
+                (unsigned long)usbLinkAgo(now, u.lastSofMs), (unsigned long)usbLinkAgo(now, u.lastTokMs),
+                (unsigned long)usbLinkAgo(now, u.lastRxMs), (unsigned)u.lastWr, (unsigned)u.lastRd,
+                (unsigned long)usbHwErrors(), (unsigned long)u.plugFlaps, u.dead ? 1 : 0,
+                (unsigned long)u.deaths);
+}
+
+// The death records, for boot and HEALTH: "prev" is what NVS held at boot
+// (an earlier run's death), "now" what this boot recorded.
+void usbDeathReport() {
+  char line[320];
+  const char *when[2] = { "prev", "now" };
+  for (int w = 0; w < 2; w++) {
+    const UsbDeathRec *rec = w ? gUsbDeathNow : gUsbDeathPrev;
+    const bool *ok = w ? gUsbDeathNowOk : gUsbDeathPrevOk;
+    if (!ok[0]) { Serial.printf("usbdeath %s none\n", when[w]); continue; }
+    for (int i = 0; i < 2; i++) {
+      if (!ok[i]) {
+        // prev: loop() never got to the alive record, or power went first
+        Serial.printf("usbdeath %s alive none\n", when[w]);
+        continue;
+      }
+      usbDeathFormat(line, sizeof line, rec[i], rec[i].screen < SCR_COUNT ? SCREEN_NAME[rec[i].screen] : "?");
+      Serial.printf("usbdeath %s %s\n", when[w], line);
+    }
+  }
+  if (gUsbDeathSkipped) Serial.printf("usbdeath skipped=%lu\n", (unsigned long)gUsbDeathSkipped);
+}
+
 // What the board is spending power on, for HEALTH and the heartbeat: the CPU
 // clock, the screen and its brightness, the radio, and whether I2S is running.
 void powerReport() {
@@ -1905,6 +2340,7 @@ void powerReport() {
                 screenOff ? " reason=" : "", screenOff ? gScreenOffWhy : "", dimStage,
                 gBrightness, linkNowUp() ? "on" : "off", audioI2sActive() ? "on" : "off",
                 gPanelDeep ? "deep" : "soft");
+  Serial.printf("devpower=%s\n", gDevPower ? "on" : "off");
   // The touch line: INT edges in all and while off, reads made while off, how
   // many found a finger, the slowest read, and TP_INT's level right now (1 is
   // idle; a line stuck at 0 never makes another falling edge).
@@ -2221,7 +2657,11 @@ void handleSerial() {
     bool ok = saveImport(in, inN);
     Serial.println(ok ? "IMPORT OK" : "IMPORT REJECTED");
     inN = 0;
-    if (ok) { Serial.println("DONE"); delay(100); ESP.restart(); }
+    // v13j: the restart runs the shutdown handler, whose job is to flush a
+    // pending save -- which would write the LIVE creature straight back over
+    // the one just imported. Same hole and same guard as WIPE below. Found on
+    // a board: a restore could never replace the creature that was running.
+    if (ok) { saveInhibited = true; Serial.println("DONE"); delay(100); ESP.restart(); }
   } else if (line == "WIPE") {
     // borra NVS y reinicia -> partida nueva (eleccion de inicial). If the save
     // could not be emptied, say so and stay up: restarting would bring the old
@@ -2237,6 +2677,47 @@ void handleSerial() {
     Serial.println("DONE");
     delay(100);
     ESP.restart();
+  } else if (line.startsWith("BOXADD")) {
+    // BOXADD <dex> <level>   (v13j, dev) a NEW creature of that species and
+    // level, with a hatch's random IVs, its learnset's moves for that level and
+    // full care. It goes into the first empty BOX slot, else the party if there
+    // is room. The live creature and the rest of the save are left alone; only
+    // the box/party blob and the Pokedex CAUGHT bit (as any catch) change.
+    String a = line.substring(6);
+    a.trim();
+    int sp = a.indexOf(' ');
+    int d = sp > 0 ? a.substring(0, sp).toInt() : 0;
+    int lv = sp > 0 ? a.substring(sp + 1).toInt() : 0;
+    if (d < 1 || d > DEX_COUNT || lv < 1 || lv > MAX_LEVEL) {
+      Serial.printf("BOXADD BAD: usage BOXADD <dex 1-%d> <level 1-%d>\n", DEX_COUNT, MAX_LEVEL);
+      return;
+    }
+    // Built through Pet like a wild creature (startWildBattle), so the IVs,
+    // the stat formula and the learnset-driven moves are the game's own. A
+    // Pet that was never begin()-ed cannot save, so this touches no NVS.
+    Pet mon;
+    mon.dbgHatchAs(d, false);
+    mon.ageMinutes = (uint32_t)(lv - 1) * MINUTES_PER_LEVEL;
+    mon.relearnFromLevel();
+    PartyMon m;
+    m.dex = d;
+    m.level = lv;
+    m.ivAtk = mon.ivAtk; m.ivDef = mon.ivDef; m.ivSpe = mon.ivSpe; m.ivHp = mon.ivHp;
+    for (int i = 0; i < MOVE_SLOTS; i++) m.moves[i] = mon.moves[i];
+    m.stateVersion = 1;               // real care state, as a caught creature has
+    m.ageMinutes = mon.ageMinutes;
+    m.lastLearnLevel = lv;            // do not replay move gates it already passed
+    m.fullness = m.joy = m.energy = m.hygiene = 100;
+    int bi = party.boxFirstFree();
+    int pi = bi < 0 ? party.firstFree() : -1;
+    if (bi < 0 && pi < 0) { Serial.println("box full"); return; }
+    bool ok = bi >= 0 ? party.boxAdd(m) : party.add(m);
+    if (!ok) { Serial.println("box full"); return; }
+    pet.markCaught(d);                // in your box = caught (v13i)
+    pet.saveNow();                    // v13q: written now, not at the next dim (EXPORT reads NVS)
+    if (bi >= 0) Serial.printf("added %s Lv.%d box=%d\n", DEX_TBL[d].name, lv, bi + 1);
+    else         Serial.printf("added %s Lv.%d party=%d\n", DEX_TBL[d].name, lv, pi + 1);
+    Serial.println("DONE");
   } else if (line.startsWith("PARTY")) {
     // PARTY          list the party
     // PARTY <dex>    bank a level-50 specimen (fills slots up for testing)
@@ -2253,7 +2734,13 @@ void handleSerial() {
         m.level = 50;
         m.ivAtk = m.ivDef = m.ivSpe = m.ivHp = 20;
         m.trAtk = m.trDef = m.trSpe = 50;
-        Serial.println(party.add(m) ? "added" : "party full");
+        // v13q: its level's moves, like BOXADD. This command banked creatures
+        // that knew NOTHING (moves 00000000), and a RAISE carried that onto the
+        // live pet: Bom's Mew (2026-12-14 21:05, PARTY 151).
+        defaultMovesFor(m.dex, (uint8_t)m.level, m.moves);
+        bool added = party.add(m);
+        if (added) { pet.markCaught(m.dex); pet.saveNow(); }   // in your party = caught (v13i); written now (v13q)
+        Serial.println(added ? "added" : "party full");
       }
     }
     Serial.printf("party %u/%u:", party.count(), PARTY_SLOTS);
@@ -2265,10 +2752,13 @@ void handleSerial() {
     Serial.println();
     Serial.println("DONE");
   } else if (line == "REG") {
+    // the RAISED list, as it always was; then all three levels' counts (v13i)
     Serial.printf("pokedex %u/%u:", pet.registeredCount(), DEX_COUNT);
     for (int i = 1; i <= DEX_COUNT; i++)
       if (pet.isRegistered(i)) Serial.printf(" %d", i);
     Serial.println();
+    Serial.printf("dex seen=%u caught=%u raised=%u of %u\n", (unsigned)pet.seenCount(),
+                  (unsigned)pet.caughtCount(), (unsigned)pet.registeredCount(), (unsigned)DEX_COUNT);
     Serial.println("DONE");
   } else if (line.startsWith("AVATAR ")) {
     // pick a character by index, as a tap in the picker would: sprite and name
@@ -2290,6 +2780,14 @@ void handleSerial() {
     screenPowerWhy(false, "cmd");
     powerReport();
     Serial.println("DONE");
+  } else if (line == "LIFE") {   // v13l: the day's caps and what has surfaced (read only)
+    lifePrint();
+    Serial.println("DONE");
+  } else if (line == "DEVPOWER ON" || line == "DEVPOWER OFF") {
+    gDevPower = line == "DEVPOWER ON";   // RAM only: see gDevPower
+    lastInteract = millis();
+    Serial.printf("devpower=%s\n", gDevPower ? "on" : "off");
+    Serial.println("DONE");
   } else if (line.startsWith("PANELOFF ")) {
     String m = line.substring(9);
     if (m == "DEEP") gPanelDeep = true;
@@ -2306,14 +2804,23 @@ void handleSerial() {
     gFlushFull = true;
     Serial.printf("flush: %s\n", gFlushPartialOff ? "full every frame" : "changed tiles only");
     Serial.println("DONE");
-  } else if (line == "USBRESET" || line == "USBRESET FULL") {
-    // v12f: the watchdog's heal, on demand, so a verifier can prove it on a
-    // board: the port drops for USBLINK_OFF_MS and comes back with up= still
-    // counting (no reboot). FULL also resets the controller block. Scheduled
-    // 300 ms out, so this reply leaves before the line is cut.
-    bool full = line == "USBRESET FULL";
-    usbLinkRequest(gUsbLink, USBLINK_WHY_CMD, full, millis(), 300);
-    Serial.printf("usb: re-enumerating in 300 ms (%s); reopen the port\n", full ? "full" : "light");
+  } else if (line == "USBDEATH" || line == "USBDEATH CLEAR") {
+    // v12g: the USB death records (usblink.h). CLEAR removes the two keys
+    // from the "usbdeath" namespace only -- the save is in "tamapoke" and is
+    // never opened here.
+    if (line == "USBDEATH CLEAR") {
+      Preferences p;
+      bool ok = p.begin(USBDEATH_NS, false);
+      if (ok) {
+        p.remove("d");
+        p.remove("a");
+        ok = !p.isKey("d") && !p.isKey("a");
+        p.end();
+      }
+      gUsbDeathPrevOk[0] = gUsbDeathPrevOk[1] = false;
+      Serial.printf("usbdeath: cleared %s\n", ok ? "ok" : "FAIL");
+    }
+    usbDeathReport();
     Serial.println("DONE");
   } else if (line == "TOUCHLOG") {
     // the screen, the modal flags and the last 12 touches (v11d)
@@ -2337,6 +2844,7 @@ void handleSerial() {
     audioReport();
     chargeReport();
     powerReport();
+    usbDeathReport();
     renderReport();
     Serial.println("DONE");
   } else if (line == "STATS") {
@@ -2346,6 +2854,7 @@ void handleSerial() {
     // which is why the installer keeps its history in the browser rather than
     // on a server keyed by this.
     Serial.printf("board=%012llX\n", ESP.getEfuseMac());
+    Serial.printf("devpower=%s\n", gDevPower ? "on" : "off");
     Serial.printf("spec=%d nv=%u com=%u fel=%u ene=%u lim=%u desc=%u sd=%d mon=%d bat=%d usb=%d rtc=%u\n",
                   pet.speciesId, pet.level(), pet.fullness, pet.joy, pet.energy,
                   pet.hygiene, pet.careMistakes, sdReady, mon.loaded,
@@ -2596,6 +3105,7 @@ void handleTouch() {
   if (sackOpen) {
     if (pressed && !wasPressed) {
       lastInteract = millis();
+      gLastTouchMs = lastInteract;
       if (screenOff) {
         screenPowerWhy(false, "touch");   // the touch that wakes the screen only wakes it
       } else {
@@ -2623,7 +3133,15 @@ void handleTouch() {
     rimMoved = false;
     swallowGesture = (dimStage > 0) || screenOff;  // si estaba a oscuras, solo despierta
     if (screenOff) screenPowerWhy(false, "touch");  // waking the screen wakes it
+    else {
+      uint32_t away = msSince(millis(), lastInteract);
+      // v13h: the first touch after WAKE_HOUR on a creature waiting for you is
+      // the good morning, not a tap on whatever is under the finger
+      if (pet.sleeping && pet.lookedAt()) swallowGesture = true;
+      if (dimStage > 0 || pet.goodMorning) uiWakeGreet(away);   // back from the dim
+    }
     lastInteract = millis();
+    gLastTouchMs = lastInteract;
   } else if (pressed) {  // sigue apoyado
     tXl = x;
     tYl = y;
@@ -2648,6 +3166,7 @@ void handleTouch() {
     // menu and the party/box sheets, behind two confirmations (v11).
   } else if (wasPressed) {  // levanta el dedo: resolver gesto
     lastInteract = millis();
+    gLastTouchMs = lastInteract;
     int dx = tXl - tX0, dy = tYl - tY0;
     uint32_t dt = millis() - tStart;
     uint8_t scr0 = uiCurrentScreen();
@@ -2688,9 +3207,12 @@ void releaseCancel();
 void uiNavBlocked();
 void onSwipeV(int dir) {
   if (pet.awaitingStarter()) return;  // bloqueado durante la eleccion de inicial
+  if (uiGrowBusy()) return;           // v13k: nothing answers while a page grows or shrinks
   // A swipe down on a release confirm is NO; anything else on it is ignored.
   if (releaseConfirm) { if (dir > 0) { releaseCancel(); uiOk(); } return; }
   if (menuOpen) { menuOpen = false; uiOk(); return; }   // any swipe closes the menu
+  // v13k (R5): the result screen's strip says BACK, so a swipe down is its OK
+  if (btlWinUntil) { if (dir > 0) btlResultDismiss(); return; }
   // Where back is refused, say so (NOPE and a hint) rather than go silent.
   if (battleOpen) { uiNavBlocked(); return; }   // no swiping out of a fight
   if (uiCurrentScreen() == SCR_LEARN) { uiNavBlocked(); return; }   // modal, like its taps
@@ -2707,11 +3229,23 @@ void onSwipeV(int dir) {
     }
     return;
   }
-  if (lanOpen)      { if (back) { lanLeave(); lanOpen = false; uiOk(); } return; }
+  // v13k (NAVSYS 4c): BACK from the link page shrinks it into its LINK cell on
+  // the gym tile's GYM / LINK screen (it used to drop you on home)
+  if (lanOpen)      {
+    if (back) {
+      lanLeave(); lanOpen = false;
+      uiGrowStart(1, choiceFill(1), true);
+      gymOpen = true; gymPick = true;
+      uiOk();
+    }
+    return;
+  }
   if (trainOpen)    { if (back) { trainOpen = false; uiOk(); } return; }
   if (bagOpen)      { if (back) { bagOpen = false; uiOk(); } return; }
   if (movePickOpen) { if (back) { movePickOpen = false; uiOk(); } return; }
-  if (boxOpen)      { if (back) { boxOpen = false; boxSel = 0; uiOk(); } return; }
+  // v13k: BACK out of the box also puts down a creature carried in (the SWAP
+  // banner goes): BACK is "never mind", not "hold that thought"
+  if (boxOpen)      { if (back) { boxOpen = false; boxSel = 0; boxSwapFrom = 0; uiOk(); } return; }
   // Either minigame exits on a swipe, keeping what was earned. A swipe cannot
   // be confused with a ball hit -- the gesture resolver separates them -- which
   // the header tap no longer could once the ball became hittable up there.
@@ -2741,7 +3275,8 @@ void onSwipeV(int dir) {
   // shortcut, which is now a convenience rather than the only way in.
   if (gymOpen) {
     if (gymPick) { if (back) { uiTileGo(TILE_PET); uiOk(); } return; }
-    if (back) { gymPick = true; rpickPage = 0; uiOk(); return; }
+    // v13k: the ladder shrinks back into its GYM cell
+    if (back) { uiGrowStart(0, choiceFill(0), true); gymPick = true; rpickPage = 0; uiOk(); return; }
     // UP no longer switches the region (v11): it changed what you were looking
     // at with no visible cause. The chooser and its arrows already do it.
     return;
@@ -2821,17 +3356,23 @@ void renderMonSheet(const PartyMon &m, bool fromBox) {
   bool leftOk = fromBox ? (party.firstFree() >= 0)
                         : (pet.ceremony == CER_NONE && !pet.awaitingStarter());
   const char *leftLbl = fromBox ? T(S_BOX_TAKE) : T(S_FOCUS);
-  gfx->fillRoundRect(PDET_L_X, PDET_BTN_Y, PDET_L_W, PDET_BTN_H, 10,
+  // v13: both buttons take the shared pill's shape (BACK's: ends of radius
+  // h/2, a two-pixel ink rim) instead of 10 px-corner boxes, so the sheet's
+  // three controls read as one family; fills, places and hit areas unchanged
+  const int pr = PDET_BTN_H / 2;
+  gfx->fillRoundRect(PDET_L_X, PDET_BTN_Y, PDET_L_W, PDET_BTN_H, pr,
                      leftOk ? UI_BAR_OK : UI_TRACK);
-  gfx->drawRoundRect(PDET_L_X, PDET_BTN_Y, PDET_L_W, PDET_BTN_H, 10, UI_INK);
-  gfx->setTextColor(leftOk ? UI_INK : 0x8410);   // ink on green: 5.9:1 (cream was 2.1)
+  gfx->drawRoundRect(PDET_L_X, PDET_BTN_Y, PDET_L_W, PDET_BTN_H, pr, UI_INK);
+  gfx->drawRoundRect(PDET_L_X + 1, PDET_BTN_Y + 1, PDET_L_W - 2, PDET_BTN_H - 2, pr - 1, UI_INK);
+  gfx->setTextColor(leftOk ? UI_INK : UI_DISABLED_TEXT);   // ink on green: 5.9:1 (cream was 2.1)
   gfx->setTextSize(2);
   gfx->setCursor(PDET_L_X + PDET_L_W / 2 - (int)strlen(leftLbl) * 6,
                  PDET_BTN_Y + PDET_BTN_H / 2 - 8);
   gfx->print(leftLbl);
 
-  gfx->fillRoundRect(PDET_R_X, PDET_BTN_Y, PDET_R_W, PDET_BTN_H, 10, UI_TEXT_BAD);
-  gfx->drawRoundRect(PDET_R_X, PDET_BTN_Y, PDET_R_W, PDET_BTN_H, 10, UI_INK);
+  gfx->fillRoundRect(PDET_R_X, PDET_BTN_Y, PDET_R_W, PDET_BTN_H, pr, UI_TEXT_BAD);
+  gfx->drawRoundRect(PDET_R_X, PDET_BTN_Y, PDET_R_W, PDET_BTN_H, pr, UI_INK);
+  gfx->drawRoundRect(PDET_R_X + 1, PDET_BTN_Y + 1, PDET_R_W - 2, PDET_BTN_H - 2, pr - 1, UI_INK);
   gfx->setTextColor(UI_WHITE);
   gfx->setTextSize(2);
   gfx->setCursor(PDET_R_X + PDET_R_W / 2 - (int)strlen(T(S_RELEASE_BTN)) * 6,
@@ -2892,9 +3433,12 @@ void renderBoxDetail() {
 void uiButtonHeights(int *out, int max, int *n) {
   // What a control is worth is what you can HIT, not what it draws: the home
   // icons are a 72 px graphic inside a 94 px disc.
-  const int h[] = { PSLOT_HUB_R * 2, PSLOT_R * 2, NAV_BACK_H, LANBTN_H,
+  // v13k: the LAN button and WILD's arrow discs are gone; the GYM / LINK /
+  // HOST / JOIN cells (hit = drawn + 6 each way) and the R1 page tabs in.
+  const int h[] = { PSLOT_HUB_R * 2, PSLOT_R * 2, NAV_BACK_H, CHOICE_H + 12,
                     BTL_CELL_H + BTL_HIT_PAD * 2,
-                    EXPLORE_BTN_H + EXPLORE_BTN_PAD * 2, BTN_HIT * 2 };
+                    WILD_CELL_HIT_Y1 - WILD_CELL_HIT_Y0 + 1, uiPageTabHitH(), BTN_HIT * 2,
+                    BOXS_HIT_H };
   int c = (int)(sizeof(h) / sizeof(h[0]));
   if (c > max) c = max;
   for (int i = 0; i < c; i++) out[i] = h[i];
@@ -2912,20 +3456,122 @@ void uiButtonHeights(int *out, int max, int *n) {
 // tappable and the greying can never point at the wrong icon.
 bool uiButtonDisabled(int i) { return pet.sleeping && i != BTN_LIGHT; }
 
+// The care row's ONE geometry: draw, tap and every test ask careTile(), so the
+// tiles and the taps cannot drift apart. ONE size (v13g): the v13f row that
+// shrank while EVOLVE showed is gone with the pill's move above the creature.
+static void careTile(int i, int *cx, int *cy, int *half, int *iconS) {
+  if (cx) *cx = buttons[i].cx;
+  if (cy) *cy = buttons[i].cy;
+  if (half) *half = BTN_HALF;
+  if (iconS) *iconS = BTN_ICON_S;
+}
+
+// v13g: the EVOLVE pill (see EVO_PILL_Y). It is up when the creature can
+// evolve, and steps aside for a celebration's few seconds, which uses the same
+// band; draw, tap and the tests ask this, so it is never live while unseen.
+// v13j: it steps aside the same way while the creature talks (the v13h wake
+// greeting and the good morning, 2.5 s), whose pill takes that band too: no
+// greeting is ever drawn over or under it.
+bool celebrating();
+bool uiSaying();
+bool uiEvolvePillUp() {
+  return pet.wantEvolveButton() && !pet.isEgg() && !pet.evolving() && !celebrating() && !uiSaying();
+}
+// The lowest row the pill answers on: the row above the top of this creature's
+// tallest home pose (petFitFor's `up`, which every pose it draws at home is
+// held to), so no tap that lands on the creature can open EVOLVE. Without the
+// sprite pack it is PET_TOP_MIN, the line no creature is drawn above. Capped
+// at a fingertip (UI_TAP_FINGER) under EVO_HIT_Y, and never shorter than the
+// 44 px hard floor (EVO_HIT_MIN_H): there it overlaps the creature's top rows.
+// v13j: the highest row this creature is drawn at on the home screen, in any
+// home pose (the hop included): petFitFor's `up`, never above PET_TOP_MIN.
+// THE answer for "what is under the creature's head" -- the EVOLVE hit area and
+// the greeting pill both ask it.
+int uiPetTopRow() {
+  int top = pmd.loaded ? PET_GROUND - petFitFor(pmd).up : PET_TOP_MIN;
+  return top < PET_TOP_MIN ? PET_TOP_MIN : top;
+}
+// v13m: the highest row this creature is drawn at WHILE IT GREETS. The greeting
+// plays the celebration's hop (POSE) and then whatever the planner gives it in
+// its mood: stand, walk, a flourish (NOD, BREATH, POSE) or a short nap when it
+// is happy; the HURT pose when it is sad. EAT (it eats only when fed) never
+// plays in those 2.5 s, and an energetic HOP is held under the pill
+// (lifePetAct). Each frame is placed the way drawPetAct places it (the v13l
+// rise clamp included), and a pose that does not fit at home is the IDLE pose
+// that stands in for it. Never above PET_TOP_MIN.
+#define GREET_AIR_PX 2   // clear rows between the greeting pill and the head
+static int petActTopDrawn(PmdMon &m, uint8_t act, int s) {
+  const PmdAct &a = m.acts[act];
+  if (!a.frames || !a.data) return 9999;
+  int base = a.base ? a.base : a.h, best = 9999;
+  for (int f = 0; f < a.frames; f++) {
+    const uint8_t *fr = a.data + (uint32_t)f * a.w * a.h;
+    int top = -1;
+    for (int r = 0; r < a.h && top < 0; r++)
+      for (int c = 0; c < a.w; c++) if (fr[r * a.w + c] != 0xFF) { top = r; break; }
+    if (top < 0) continue;
+    int ground = PET_GROUND, rise = pmdFrameRise(a, (uint8_t)f) * s;
+    if (rise > LIFE_PET_HOP_MAX) ground += rise - LIFE_PET_HOP_MAX;
+    int y = ground - (base - top) * s;
+    if (y < best) best = y;
+  }
+  return best;
+}
+int uiGreetTopRow() {
+  if (!pmd.loaded) return PET_TOP_MIN;
+  const PetFit &f = petFitFor(pmd);
+  static const uint8_t HAPPY[] = { PMD_POSE, PMD_IDLE, PMD_WALKL, PMD_WALKR, PMD_NOD, PMD_BREATH, PMD_SLEEP };
+  static const uint8_t SAD[] = { PMD_POSE, PMD_IDLE, PMD_HURT };
+  bool sad = pet.mood() == MOOD_SAD;
+  const uint8_t *acts = sad ? SAD : HAPPY;
+  int n = sad ? (int)sizeof(SAD) : (int)sizeof(HAPPY), top = 9999;
+  for (int i = 0; i < n; i++) {
+    uint8_t a = acts[i];
+    if (!pmd.has(a)) continue;
+    if (!(f.ok & (1 << a))) a = PMD_IDLE;   // drawPetAct's stand-in
+    int t = petActTopDrawn(pmd, a, f.s);
+    if (t < top) top = t;
+  }
+  if (top == 9999) return uiPetTopRow();
+  return top < PET_TOP_MIN ? PET_TOP_MIN : top;
+}
+int uiEvolveHitBottom() {
+  int b = uiPetTopRow() - 1;
+  if (b > EVO_HIT_Y + UI_TAP_FINGER - 1) b = EVO_HIT_Y + UI_TAP_FINGER - 1;
+  if (b < EVO_HIT_Y + EVO_HIT_MIN_H - 1) b = EVO_HIT_Y + EVO_HIT_MIN_H - 1;
+  return b;
+}
+// The hit area, [x, x + w) x [y, y + h): what onTap and uiCareButtonAt test.
+void uiEvolveButtonRect(int *x, int *y, int *w, int *h) {
+  *x = EVO_HIT_X; *y = EVO_HIT_Y; *w = EVO_HIT_W; *h = uiEvolveHitBottom() - EVO_HIT_Y + 1;
+}
+// The drawn pill, for the tests and the gate.
+void uiEvolvePillRect(int *x, int *y, int *w, int *h) {
+  *x = EVO_PILL_X; *y = EVO_PILL_Y; *w = EVO_PILL_W; *h = EVO_PILL_H;
+}
+bool uiEvolveHit(int x, int y) {
+  if (!uiEvolvePillUp()) return false;
+  int bx, by, bw, bh; uiEvolveButtonRect(&bx, &by, &bw, &bh);
+  return x >= bx && x < bx + bw && y >= by && y < by + bh;
+}
+static_assert(EVO_PILL_Y + EVO_PILL_H <= PET_TOP_MIN - 1, "the EVOLVE pill is drawn above every creature, with 1 px of air");
+static_assert(EVO_PILL_Y >= EVO_HIT_Y && EVO_PILL_Y + EVO_PILL_H <= PET_TOP_MIN, "the drawn pill lies inside its smallest hit area");
+static_assert(EVO_HIT_MIN_H >= 44, "the EVOLVE hit area is never under the 44 px hard floor");
+static_assert(EVO_HIT_Y + EVO_HIT_MIN_H - 1 < PET_GROUND - 40, "and a tall creature keeps most of its body for petting");
+static_assert(EVO_PILL_X >= EVO_HIT_X && EVO_PILL_X + EVO_PILL_W <= EVO_HIT_X + EVO_HIT_W, "and inside its width");
+
 int uiSleepButton(int *cx, int *cy) {
-  if (cx) *cx = buttons[BTN_LIGHT].cx;
-  if (cy) *cy = buttons[BTN_LIGHT].cy;
+  careTile(BTN_LIGHT, cx, cy, nullptr, nullptr);
   return BTN_LIGHT;
 }
 
 void uiButtonAt(int i, int *cx, int *cy, int *half) {
   if (i < 0 || i >= BTN_COUNT) return;
-  if (cx) *cx = buttons[i].cx;
-  if (cy) *cy = buttons[i].cy;
-  if (half) *half = BTN_HALF;
+  careTile(i, cx, cy, half, nullptr);
 }
 
-// The difficulty pills' TAP areas: the pill plus a little padding, never the
+// The gym difficulty pill's TAP area (WILD lost its pill in v13e: its EASY and
+// HARD cells start the fight): the pill plus a little padding, never the
 // full width of the panel. A full-width band is what let a tap meant for the
 // first gym row (or for nothing) flip the ladder to HARD (v11). There is no
 // padding BELOW the gym pill, so a dead band separates it from the first row.
@@ -2935,24 +3581,22 @@ static int difPillW(bool hard, int minW) {
   int dw = (int)strlen(T(hard ? S_HARD : S_EASY)) * 12 + 48;
   return dw < minW ? minW : dw;
 }
-void uiDifHitRect(bool explore, int *x0, int *y0, int *x1, int *y1) {
-  int w = explore ? difPillW(exploreHard, 140) : difPillW(gymHard, 120);
-  int top = explore ? EXPLORE_DIF_Y : GYMDIF_Y;
-  int h = explore ? EXPLORE_DIF_H : GYMDIF_H;
+void uiDifHitRect(int *x0, int *y0, int *x1, int *y1) {
+  int w = difPillW(gymHard, 120);
   *x0 = CX - w / 2 - DIF_PAD_X;
   *x1 = CX + w / 2 + DIF_PAD_X;
-  *y0 = top - DIF_PAD_Y;
-  *y1 = top + h + (explore ? DIF_PAD_Y : 0);
+  *y0 = GYMDIF_Y - DIF_PAD_Y;
+  *y1 = GYMDIF_Y + GYMDIF_H;
 }
-static bool difPillHit(bool explore, int16_t x, int16_t y) {
+static bool difPillHit(int16_t x, int16_t y) {
   int x0, y0, x1, y1;
-  uiDifHitRect(explore, &x0, &y0, &x1, &y1);
+  uiDifHitRect(&x0, &y0, &x1, &y1);
   return x >= x0 && x <= x1 && y >= y0 && y <= y1;
 }
 
 void gymHeaderRects(int *pillTop, int *pillBot, int *rowTop) {
   int x0, y0, x1, y1;
-  uiDifHitRect(false, &x0, &y0, &x1, &y1);
+  uiDifHitRect(&x0, &y0, &x1, &y1);
   if (pillTop) *pillTop = y0;
   if (pillBot) *pillBot = y1;
   if (rowTop) *rowTop = GYM_ROW_Y(0);
@@ -3015,24 +3659,56 @@ bool partyHubAt(int16_t x, int16_t y) {
   return dx * dx + dy * dy <= PSLOT_HUB_R * PSLOT_HUB_R;
 }
 
+// The box's slot i (0..5 on a page): its sprite centre column and foot line,
+// and the rect that answers a tap. Drawing, tapping and box_test all ask these.
+void boxSlotFoot(int i, int *cx, int *gy) {
+  if (cx) *cx = BOXS_COL0 + (i % 3) * BOXS_PITCH;
+  if (gy) *gy = (i / 3) ? BOXS_FOOT1 : BOXS_FOOT0;
+}
+void boxSlotRect(int i, int *x, int *y, int *w, int *h) {
+  int cx, gy; boxSlotFoot(i, &cx, &gy);
+  *x = cx - BOXS_HIT_W / 2; *y = gy - BOXS_HIT_UP; *w = BOXS_HIT_W; *h = BOXS_HIT_H;
+}
+int boxSlotAt(int16_t x, int16_t y) {
+  int dx = x - CX, dy = y - CY;
+  if (dx * dx + dy * dy > 205 * 205) return -1;   // clipped to r 205 (none of the rects reaches it)
+  for (int i = 0; i < BOX_PER_PAGE; i++) {
+    int rx, ry, rw, rh; boxSlotRect(i, &rx, &ry, &rw, &rh);
+    if (x >= rx && x < rx + rw && y >= ry && y < ry + rh) return i;
+  }
+  return -1;
+}
+void uiSwapBannerRect(int *x, int *y, int *w, int *h) { *x = SWAPB_X; *y = SWAPB_Y; *w = SWAPB_W; *h = SWAPB_H; }
+// v13k F3: a refused deposit shakes the SWAP banner, +-6 px, 3 swings in
+// 120 ms -- the kids' boards run snd=off, so the deny sound alone shows nothing
+#define SWAP_SHAKE_MS 120
+int uiSwapShakeDx() {
+  if (!boxShakeAt) return 0;
+  uint32_t t = millis() - boxShakeAt;
+  if (t >= SWAP_SHAKE_MS) return 0;
+  return (int)lroundf(6.0f * sinf((float)t * 6.2831853f * 3.0f / SWAP_SHAKE_MS));
+}
+bool uiSwapShaking() { return boxShakeAt && millis() - boxShakeAt < SWAP_SHAKE_MS; }
+bool uiDoneBannerUp() { return boxDoneUntil && (int32_t)(millis() - boxDoneUntil) < 0; }
+
 // Exposed so hit_test can hold every control to the finger floor without
 // keeping its own copy of the number it is enforcing.
 int uiTapFinger() { return UI_TAP_FINGER; }
+int uiTapMin() { return UI_TAP_MIN; }
 
 // The home icons' TAP radius, which is larger than the graphic they draw.
 int uiButtonHitR() { return BTN_HIT; }
 
 // Which care button a tap at (x, y) belongs to, or -1. While EVOLVE shows,
-// its rectangle is cut out of the LIGHT and BATH discs (which reach y 417
-// over its top edge), so the two hit areas are disjoint by definition rather
-// than settled by which check happens to run first. With the button down the
-// discs are whole again.
+// its rectangle is cut out of the care discs, so the two hit areas are
+// disjoint by definition rather than settled by which check happens to run
+// first. (v13g: the pill sits above the creature, far from the row, so this
+// never bites today; the rule stays so a future move cannot make it.)
 int uiCareButtonAt(int x, int y) {
-  if (pet.wantEvolveButton() && x >= EVO_BTN_X && x <= EVO_BTN_X + EVO_BTN_W &&
-      y >= EVO_BTN_Y && y <= EVO_BTN_Y + EVO_BTN_H)
-    return -1;
+  if (uiEvolveHit(x, y)) return -1;
   for (int i = 0; i < BTN_COUNT; i++) {
-    int dx = x - buttons[i].cx, dy = y - buttons[i].cy;
+    int tcx, tcy; careTile(i, &tcx, &tcy, nullptr, nullptr);
+    int dx = x - tcx, dy = y - tcy;
     if (dx * dx + dy * dy <= BTN_HIT * BTN_HIT) return i;
   }
   return -1;
@@ -3076,9 +3752,13 @@ void partyTap(int16_t x, int16_t y) {
     return;   // a miss does nothing; BACK closes the sheet (v11)
   }
   if (!partyPick && partyHubAt(x, y)) {
-    boxOpen = true;                  // open the box, nothing picked yet
+    // v13k (NAVSYS 3 A, swap frame 1): the crate opens the box CARRYING the
+    // picked creature (the SWAP banner and ring say which), or just the box
+    // when nothing is picked. It used to drop the pick, so the swap needed the
+    // creature tapped a second time -- a path nobody could see.
+    boxOpen = true;
     boxPage = 0;
-    boxSwapFrom = 0;
+    boxDoneUntil = 0;
     uiOk();
     return;
   }
@@ -3096,6 +3776,7 @@ void partyTap(int16_t x, int16_t y) {
     if (boxSel) {                    // a box creature is waiting for a slot
       party.swapPartyBox(i, boxSel - 1);
       boxSel = 0;
+      boxDoneUntil = millis() + DONE_BANNER_MS;   // v13k: DONE, as after a box-side trade
       uiSfx(SFX_MEDAL);
       return;
     }
@@ -3136,6 +3817,7 @@ void onSwipe(int dir) {
   // horizontal still pages it there. The rim is not a gesture anyone has been
   // taught on the first screen they ever see.
   if (pet.awaitingStarter()) { rpickSwipe(dir); return; }
+  if (uiGrowBusy()) return;     // v13k: nothing answers while a page grows or shrinks
   if (releaseConfirm) return;   // the confirm is answered with a tap
   if (menuOpen) { menuOpen = false; uiOk(); return; }   // any swipe closes the menu
   if (battleOpen) { uiNavBlocked(); return; }   // no swiping out of a fight
@@ -3148,10 +3830,13 @@ void onSwipe(int dir) {
     if (partyDetail) { partyDetail = 0; uiOk(); return; }
     if (partyPick) { partyPick = false; pet.clearEnded(); }
     if (pet.ceremony || releaseConfirm || martConfirmItem) return;
+    // no dots, no swipe: inside, not on the ring. I2: it nudges and BACK pulses
+    if (!uiNavRing()) { if (uiNavBackShown()) uiNavRefuseSideways(dir); uiDeny(); return; }
     int n = t - dir;   // the content follows the finger
     // IT BUMPS. This is the whole point of the axis: a horizontal swipe can no
     // longer close anything, so it cannot be confused with paging.
     if (n < 0 || n >= TILE_COUNT) { uiDeny(); return; }
+    uiNavSlideStart(t, dir);
     uiTileGo(n);
     uiOk();
     return;
@@ -3161,12 +3846,11 @@ void onSwipe(int dir) {
   // any more, so here horizontal simply backs out.
   // Every one of these does something, so every one ticks (uiOk() in a swipe
   // is the soft SFX_SWIPE; leaving a minigame plays its own cue instead).
-  if (pickOpen) { onSwipeV(1); return; }   // the same way out as BACK
-  if (avatarPickOpen) { avatarPickOpen = false; uiOk(); return; }
-  if (trainOpen) { trainOpen = false; uiOk(); return; }
-  if (bagOpen) { bagOpen = false; uiOk(); return; }
-  if (movePickOpen) { movePickOpen = false; uiOk(); return; }
-  if (boxOpen) { boxOpen = false; boxSel = 0; uiOk(); return; }
+  // I2 (v13e): an inside screen with the BACK strip no longer backs out
+  // sideways -- that made one gesture mean "next" on the ring and "leave"
+  // here. It nudges the way the finger went, springs back, and BACK pulses
+  // under it: the way out is down. The deny sound still plays.
+  if (uiNavBackShown()) { uiNavRefuseSideways(dir); uiDeny(); return; }
   if (gameOpen) { uiOk(); leaveGame(); return; }   // swipe out, keeping what you earned
   if (spdOpen) { uiOk(); leaveSpeed(); return; }
   if (kbOpen) { uiNavBlocked(); return; }
@@ -3176,6 +3860,9 @@ void onSwipe(int dir) {
 
 void onTap(int16_t x, int16_t y) {
   gTapBy = "main";
+  if (uiGrowBusy()) { gTapBy = "grow"; return; }   // v13k: ignored while a page grows or shrinks
+  lifeOnTap();   // v13l: any tap ends a nap
+  uiBarHintDismiss();   // v13g: the bar hint is a picture; a tap anywhere puts it away and still lands
   if (pet.awaitingStarter()) {  // primera partida: region y luego inicial
     if (!starterRegionDone) {
       int r = regionPickTap(x, y, RPICK_FOR_START);
@@ -3190,6 +3877,7 @@ void onTap(int16_t x, int16_t y) {
       int ry = STARTER_ROW_Y + i * (STARTER_ROW_H + STARTER_ROW_GAP);
       if (x >= 70 && x <= 396 && y >= ry && y <= ry + STARTER_ROW_H) {
         pet.chooseStarter(starterOf(pet.region, (uint8_t)i));
+        gNavPeekDue = true;   // nav B: home's first showing peeks at the next screen
         uiOk();
         break;
       }
@@ -3222,14 +3910,9 @@ void onTap(int16_t x, int16_t y) {
       uiOk();
       return;
     }
-    if (difPillHit(true, x, y)) {
-      exploreHard = !exploreHard;
-      uiOk();
-      return;
-    }
-    if (x >= EXPLORE_BTN_X && x <= EXPLORE_BTN_X + EXPLORE_BTN_W &&
-      y >= EXPLORE_BTN_Y - EXPLORE_BTN_PAD &&
-      y <= EXPLORE_BTN_Y + EXPLORE_BTN_H + EXPLORE_BTN_PAD) {
+    int cell = wildCellAt(x, y);   // EASY or HARD: the cell IS the start
+    if (cell >= 0) {
+      exploreHard = cell == 1;
       if (!startWildBattle(currentExploreRegion(), exploreHard)) { uiDeny(); return; }
       exploreOpen = false;
       uiOk();
@@ -3258,6 +3941,7 @@ void onTap(int16_t x, int16_t y) {
   }
   if (playerOpen) {
     gTapBy = "playerOpen";
+    if (int dir = uiPageTabAt(x, y)) { uiPageBy(dir, true); return; }   // R1: the page tabs (wrap)
     if (playerPage == 0 && y >= 32 && y < 68) {   // the name: rename yourself
       openKeyboardFor(KB_TRAINER);
       uiOk();
@@ -3285,16 +3969,18 @@ void onTap(int16_t x, int16_t y) {
   }
   if (gymOpen && gymPick) {
     gTapBy = "gymOpen && gymPick";
-    int r = regionPickTap(x, y, RPICK_FOR_GYMS);
-    if (r >= 0) {
-      gymRegion = (uint8_t)r;
-      gymPage = 0;
+    // v13k (NAVSYS 4c): two equal cells; the tapped one grows into its page.
+    // GYM opens the ladder on the region last looked at (the tabs move it).
+    int c = choiceCellAt(x, y);
+    if (c == 0) {
+      uiGrowStart(0, choiceFill(0), false);
+      gymPage = gymNextPage();   // v13k F1: on the next leader to beat
       gymPick = false;
       uiOk();
       return;
     }
-    if (y >= LANBTN_Y && y <= LANBTN_Y + LANBTN_H &&
-        x >= LANBTN_X && x <= LANBTN_X + LANBTN_W) {   // LAN battle
+    if (c == 1) {                                    // LINK
+      uiGrowStart(1, choiceFill(1), false);
       gymOpen = false; gymPick = false;
       lan.state = LINK_OFF;
       lanOpen = true;
@@ -3305,8 +3991,15 @@ void onTap(int16_t x, int16_t y) {
   }
   if (gymOpen) {
     gTapBy = "gymOpen";
-    if (difPillHit(false, x, y)) {   // the difficulty pill, not its whole row
+    if (int dir = uiPageTabAt(x, y)) {   // R1: the region tabs (wrap)
+      gymRegion = (uint8_t)((gymRegion + dir + GYM_REGIONS) % GYM_REGIONS);
+      gymPage = gymNextPage();
+      uiOk();
+      return;
+    }
+    if (difPillHit(x, y)) {   // the difficulty pill, not its whole row
       gymHard = !gymHard;
+      gymPage = gymNextPage();   // the other ladder has its own badges
       uiOk();
       return;
     }
@@ -3494,12 +4187,14 @@ void onTap(int16_t x, int16_t y) {
   }
   if (feedMenuUntil) {       // selector de comida
     uiOk();   // a tap outside the tray closes it; a berry plays EAT instead
-    if (millis() < feedMenuUntil && y >= FEED_MENU_Y && y <= FEED_MENU_Y + FEED_MENU_H &&
-        x >= FEED_MENU_X && x <= FEED_MENU_X + FEED_MENU_W) {
-      int item = (x - FEED_MENU_X) / (FEED_MENU_W / 4);
-      if (item > 3) item = 3;
+    int item = millis() < feedMenuUntil ? uiCareButtonAt(x, y) : -1;
+    if (item >= 0) {          // the tile's own food (FEED_ICONS)
       if (item == 3) pet.feedCandy();
-      else pet.feedBerry(item);
+      else {
+        bool loved = pet.lovesBerry(item) && !pet.sleeping && !pet.isEgg();
+        pet.feedBerry(item);
+        lifeOnFeed((uint8_t)item, loved);   // v13l: its favourite: a hop and a note after
+      }
       uiSfx(SFX_EAT);
     }
     feedMenuUntil = 0;
@@ -3515,8 +4210,7 @@ void onTap(int16_t x, int16_t y) {
     return;
   }
   // boton de evolucion: abre el dialogo evolucionar/mantener
-  if (pet.wantEvolveButton() && x >= EVO_BTN_X && x <= EVO_BTN_X + EVO_BTN_W &&
-      y >= EVO_BTN_Y && y <= EVO_BTN_Y + EVO_BTN_H) {
+  if (uiEvolveHit(x, y)) {
     choiceKind = 1; choiceUntil = millis() + 12000;
     uiOk();
     return;
@@ -3554,11 +4248,20 @@ void onTap(int16_t x, int16_t y) {
     uiOk();
     return;
   }
+  // v13l: buttons, then the visitor, then the pet, then the scene. A tap on
+  // the visitor is a wild fight and never also pets or turns the head.
+  if (lifeVisitorHit(x, y)) {
+    gTapBy = "lifeVisitorHit(x, y)";
+    if (lifeVisitBattle()) uiOk(); else uiDeny();
+    return;
+  }
   // tocar al bicho = caricia
   if (inPetZone(x, y)) {
     gTapBy = "inPetZone(x, y)";
     pet.caress();
-    if (!pet.sleeping) uiSfx(SFX_HEART);
+    if (!pet.sleeping) { uiSfx(SFX_HEART); lifeOnPetTap(); }
+  } else if (y < PET_FLOOR) {
+    if (lifeOnSceneTap(x, y)) uiOk();   // v13l: it looks toward the tap; nothing is drawn there
   }
 }
 
@@ -3570,6 +4273,23 @@ uint16_t inkColor() { return gNight ? UI_INK_NIGHT : UI_INK; }
 // ---------- escena de fondo: bioma del tipo + hora real del RTC ----------
 
 #define C565(r, g, b) ((uint16_t)((((r) >> 3) << 11) | (((g) >> 2) << 5) | ((b) >> 3)))
+// The four action colours (v13; also WILD's EASY/HARD cells, v13e): warm red-orange to FIGHT, yellow BAG, green
+// PARTY, blue RUN. UI_INK on each is >= 4.5:1 (btlmenu_test measures it).
+static const uint16_t BTLM_FILL[4] = {
+  C565(0xF2, 0x7A, 0x4A), C565(0xF6, 0xCE, 0x46), C565(0x7C, 0xC8, 0x6E), C565(0x86, 0xB0, 0xE8) };
+static void btlPrintBold(int x, int y, int sz, const char *s);
+// An unearned badge's edge, and the player card's empty badge rings (v13e):
+// #8b8573, 3.21:1 on the cream page (#f2efe1) and 3.68:1 on white -- a
+// shape to fill, readable (>= 3:1 for a graphic) but quieter than ink.
+#define BADGE_EDGE_GREY UI_SCROLL_DAY
+// v13k: the ME card's hard ring. (176,112,0) read brown next to the vivid
+// art; the proxy's (205,140,0) is 2.4:1 on the cream page, under the 3:1 a
+// graphic needs, so the outer ring is lifted only as far as 3:1 allows:
+// (192,118,0), 3.06:1 (v13k_test measures it). The inner ring is the lit gold.
+#define BADGE_HALO_DEEP C565(192, 118, 0)
+#define BADGE_HALO_LIT C565(255, 200, 40)
+uint16_t uiBadgeHaloDeep() { return BADGE_HALO_DEEP; }   // v13k_test measures it on the page
+bool badgeEdge(const uint8_t *idx, int r, int c);
 #define HORIZON 232  // linea donde el cielo se encuentra con el suelo
 
 uint16_t lerp565(uint16_t a, uint16_t b, int i, int n) {
@@ -3625,7 +4345,14 @@ int skyDiscX(int titleLen, int rFull, int cy, int *rOut) {
   return -1;
 }
 
-void drawScene(uint8_t biome, uint32_t now, bool night) { drawSceneG(biome, now, night, 0, true); }
+// v13p: WILD and the Mart (the only two callers) carry the painted scene down
+// to the strip instead of cutting to the flat ground colour at y 312, which
+// drew a hard line through EASY/HARD and the item rows.
+extern int8_t gHomeShown;
+void drawScene(uint8_t biome, uint32_t now, bool night) {
+  drawSceneG(biome, now, night, 0, true);
+  if (gHomeShown >= 0) sceneExtendToStrip(gHomeShown);
+}
 
 // ---- v12: the home scene, a painted picture per time of day ----
 //
@@ -3788,6 +4515,19 @@ int uiPlateAlpha(uint16_t fg, uint16_t pc) {
     if (uiContrast565(fg, uiBlend16(worst, pc, a)) >= 4.6f) return a;
   return 16;
 }
+// A plate's rounded corners: how far row yy (0..h-1) of a w x h plate starts
+// in from its left edge (and ends in from its right). uiPlate draws with it, so
+// a test asks the same numbers the pixels came from (v13p).
+int uiPlateRowInset(int w, int h, int yy) {
+  int r = h / 2 < 10 ? h / 2 : 10;
+  int dy = yy < r ? r - yy : (yy >= h - r ? yy - (h - r - 1) : 0);
+  if (!dy) return 0;
+  int ex = 0;
+  while (ex <= r && (ex * ex + dy * dy) <= r * r) ex++;      // dx values that are INSIDE
+  // inside means dx*dx + dy*dy <= r*r, dx = r - xx on the left: keep xx >= r - (ex - 1)
+  int x0 = r - (ex - 1); if (x0 < 0) x0 = 0;
+  return x0 > w / 2 ? w / 2 : x0;
+}
 void uiPlate(int x, int y, int w, int h, uint16_t fg) {
   if (!gPlates) return;
   uint16_t *fb = gfx->getFramebuffer();
@@ -3809,20 +4549,11 @@ void uiPlate(int x, int y, int w, int h, uint16_t fg) {
   // a blend over what is already there: never a cover
   fbOp(x, y, w, h, 21, fg, 0, false);
   const int prA = ((pc >> 11) & 31) * A, pgA = ((pc >> 5) & 63) * A, pbA = (pc & 31) * A;
-  int r = h / 2 < 10 ? h / 2 : 10;
   for (int yy = 0; yy < h; yy++) {
     int py = y + yy;
     if (py < 0 || py >= 466) continue;
-    int dy = yy < r ? r - yy : (yy >= h - r ? yy - (h - r - 1) : 0);
     // the span of this row inside the rounded corners, without a test per pixel
-    int x0 = 0, x1 = w;
-    if (dy) {
-      int ex = 0;
-      while (ex <= r && (ex * ex + dy * dy) <= r * r) ex++;      // dx values that are INSIDE
-      // inside means dx*dx + dy*dy <= r*r, dx = r - xx on the left: keep xx >= r - (ex - 1)
-      x0 = r - (ex - 1); if (x0 < 0) x0 = 0;
-      x1 = w - x0;
-    }
+    int x0 = uiPlateRowInset(w, h, yy), x1 = w - x0;
     int xs = x + x0 < 0 ? -x : x0, xe = x + x1 > 466 ? 466 - x : x1;
     uint16_t *row = fb + (size_t)py * 466 + x;
     for (int xx = xs; xx < xe; xx++) {
@@ -3838,8 +4569,12 @@ void uiPlate(int x, int y, int w, int h, uint16_t fg) {
 }
 // The plate for text at (x, y) of n characters at size sz: 6 px of air beside
 // the inked box (n*6*sz - sz wide, 7*sz tall), 4 above and below.
+void uiPlateTextRect(int x, int y, int n, int sz, int *px, int *py, int *pw, int *ph) {
+  *px = x - 6; *py = y - 4; *pw = n * 6 * sz - sz + 12; *ph = 7 * sz + 8;
+}
 void uiPlateText(int x, int y, int n, int sz, uint16_t fg) {
-  uiPlate(x - 6, y - 4, n * 6 * sz - sz + 12, 7 * sz + 8, fg);
+  int px, py, pw, ph; uiPlateTextRect(x, y, n, sz, &px, &py, &pw, &ph);
+  uiPlate(px, py, pw, ph, fg);
 }
 
 // v12c: a soft contact shadow under a creature: an ellipse of black blended at
@@ -3868,6 +4603,34 @@ void uiGroundShadow(int cx, int gy, int rx, int lo, int hi) {
       if (a <= 0) continue;
       uint16_t &c = fb[py * 466 + px];
       c = uiBlend16(c, 0x0000, a);
+      gFbDirectWr++; gFbDirectRd++;
+    }
+  }
+}
+
+// v13: a painted ground platform under a battle combatant -- a flat oval of
+// the scene itself, pulled 3/16 toward black, with a lighter lip along its
+// far (upper) rim and a darker one along its near (lower) rim, so the creature
+// and its contact shadow stand on a floor. A blend over what is there (never a
+// cover), clipped to the glass (r 229) and to y <= yMax; reports to fbOp().
+bool gPlatformOff = false;   // tests: the frame without the platforms
+void uiGroundPlatform(int cx, int gy, int rx, int ry, int yMax) {
+  uint16_t *fb = gfx->getFramebuffer();
+  if (!fb || rx < 8 || ry < 3 || gPlatformOff) return;
+  fbOp(cx - rx, gy - ry, 2 * rx + 1, 2 * ry + 1, 23, (uint32_t)(uint16_t)rx | ((uint32_t)(uint16_t)ry << 16), (uint32_t)yMax, false);
+  for (int yy = -ry; yy <= ry; yy++) {
+    int py = gy + yy;
+    if (py < 0 || py >= 466 || py > yMax) continue;
+    for (int xx = -rx; xx <= rx; xx++) {
+      int px = cx + xx;
+      if (px < 0 || px >= 466) continue;
+      int dx = px - 233, dy = py - 233;
+      if (dx * dx + dy * dy > 229 * 229) continue;
+      int t = (xx * xx * 256) / (rx * rx) + (yy * yy * 256) / (ry * ry);   // 0 centre .. 256 rim
+      if (t > 256) continue;
+      uint16_t &c = fb[py * 466 + px];
+      if (t > 200) c = yy < 0 ? uiBlend16(c, 0xFFFF, 5) : uiBlend16(c, 0x0000, 7);   // the lip
+      else c = uiBlend16(c, 0x0000, 3);
       gFbDirectWr++; gFbDirectRd++;
     }
   }
@@ -4072,6 +4835,8 @@ void uiTileGo(int i) {
   avatarPickOpen = false;
   boxOpen = false;
   boxDetail = partyDetail = 0;
+  boxSwapFrom = 0;          // v13k: a pick shows as the SWAP banner; it does not follow you around
+  boxDoneUntil = 0;
   galleryDetail = 0;
   martOpen = false;
   martConfirmItem = ITEM_NONE;
@@ -4123,6 +4888,11 @@ static uint8_t *uiRimTarget(uint8_t *pages) {
       n = k ? (uint8_t)((k + PICK_PER_PAGE - 1) / PICK_PER_PAGE) : 1;
       break;
     }
+    // v13k: the battle bag, while its sheet is up (the fight's other menus
+    // do not page)
+    case SCR_BATTLE:
+      if (btlBagSheetUp()) { p = &btlBagPage; n = btlBagPages(); }
+      break;
     default: break;
   }
   if (pages) *pages = n ? n : 1;
@@ -4142,22 +4912,46 @@ uint8_t uiRimPage() {
   return p ? *p : 0;
 }
 
+// The page `dir` steps from here, through uiRimTarget()'s one table: clamped
+// for the rim (it can never close a screen), wrapped for the box's page tabs
+// (each tab names the page it goes to, so 1/3's left tab says 3/3). -1 when
+// nothing pages here.
+// v13k (R1 on every paged screen): the page variable the side tabs move --
+// the region chooser's rpickPage where one is up, else the rim table's
+static uint8_t *uiPagerTarget(uint8_t *pages) {
+  uint8_t m = rpickModeNow();
+  if (m != 0xFF) { if (pages) *pages = rpickPageCount(m); return &rpickPage; }
+  return uiRimTarget(pages);
+}
+uint8_t uiPagerPages() { uint8_t n = 1; uiPagerTarget(&n); return n; }
+int uiPageAfter(int dir, bool wrap) {
+  uint8_t n = 1;
+  uint8_t *p = uiPagerTarget(&n);
+  if (!p || n < 2) return -1;
+  int v = (int)(*p) + dir;
+  if (wrap) v = (v % n + n) % n;
+  else { if (v < 0) v = 0; if (v >= n) v = n - 1; }
+  return v;
+}
+bool uiPageBy(int dir, bool wrap) {
+  uint8_t *p = uiPagerTarget(nullptr);
+  int v = uiPageAfter(dir, wrap);
+  if (!p || v < 0 || v == (int)(*p)) return false;
+  *p = (uint8_t)v;
+  if (uiCurrentScreen() == SCR_GALLERY) galleryDirty = true;
+  uiOk();
+  return true;
+}
 // dir > 0 is clockwise, which is forwards.
 void onRim(int dir) {
   // Under a yes/no dialog the bar is not drawn, so it does not page either:
   // turning the Mart's page behind a buy question played a tick for nothing.
   if (uiConfirmUp()) return;
+  // v13k (R1, Brian 2026-12-15 "Yes, in this build"): a screen with side tabs
+  // pages with them alone -- one paging control, no second hidden one
+  if (uiPageTabsShown()) return;
   if (rpickSwipe(-dir)) return;   // the chooser pages itself, and WRAPS
-  uint8_t n = 1;
-  uint8_t *p = uiRimTarget(&n);
-  if (!p || n < 2) return;
-  int v = (int)(*p) + dir;
-  if (v < 0) v = 0;
-  if (v >= n) v = n - 1;          // CLAMPS: the rim can never close a screen
-  if (v == (int)(*p)) return;
-  *p = (uint8_t)v;
-  if (uiCurrentScreen() == SCR_GALLERY) galleryDirty = true;
-  uiOk();
+  uiPageBy(dir, false);           // CLAMPS: the rim can never close a screen
 }
 
 // The touch is on the arc scrollbar: far enough out and within the bar's
@@ -4181,48 +4975,512 @@ static inline uint16_t uiChromeInk() {
   return uiCurrentScreen() == SCR_MAIN ? inkColor() : UI_INK;
 }
 
+// NAV B (v13e; the v13b mock made real, Brian's pick). One rule: DOTS mean
+// you can swipe, BACK means you are inside something. Both live in ONE dark
+// strip at the bottom of the glass (UI_INK, y >= NAV_STRIP_Y):
+//   - a RING screen (a stop on the swipe axis: home, ME, PARTY, WILD, MART and
+//     the GYMS and DEX choosers) has no side tabs and no BACK pill; its strip
+//     shows the screen's name and the dots
+//   - an INSIDE screen (anything else with BACK: a region's dex grid, a gym
+//     ladder, a card, the bag, settings...) has BACK in that strip, no dots
+//   - a swipe between ring screens slides the content (NAV_SLIDE_MS), the
+//     active dot glides to its new spot, and the name changes at once
+//   - pre-readers: right after the starter is picked (gNavPeekDue, RAM only:
+//     the save format does not change), home's next screen peeks in
+//     NAV_PEEK_PX for NAV_PEEK_MS with a small hand drawing the swipe
+// Cost: one 466 x 466 PSRAM snapshot (424 KB) for the slide, and a
+// full-panel resend each frame of a slide or the peek (~5 frames each at
+// NAV_ANIM_FRAME_MS).
+bool gNavPeekDue = false;
+#define NAV_SLIDE_MS 150
+#define NAV_PEEK_MS 1000
+#define NAV_PEEK_PX 20
+#define NAV_PAGE_R 229          // a page's disc, inside its r 231 fill
+#define NAV_STRIP_Y 406         // the strip's top edge (option B's band)
+#define NAV_NAME_Y 414          // the name, size 2: y 414..427 (home's own name line)
+#define NAV_DOT_Y 440           // the dots, under it: the spot BACK's pill (388..432) used to hold
+#define NAV_DOT_PITCH 22
+#define NAV_DOT_OFF UI_SCROLL_DAY   // the other dots on the strip: 3.9:1 on UI_INK
+// The strip's top on this screen: on the egg screen it starts under the
+// region pill (y 374..408), which it must not clip.
+// The keyboard's rows reach y 388, so its strip starts at 394 (uiKbExitTop).
+int uiKbExitTop();
+int uiNavStripTop() {
+  if (kbOpen) return uiKbExitTop();
+  if (uiCurrentScreen() == SCR_MAIN && pet.isEgg()) return uiEggRegionBottom() + 2;
+  return NAV_STRIP_Y;
+}
+// The strip's box: its top edge's chord across the glass, down to the panel's
+// bottom row. It is drawn row by row on the glass (r 233), never as a square.
+void uiNavStripRect(int *x, int *y, int *w, int *h) {
+  int top = uiNavStripTop(), dy = top - CY;
+  int half = (int)ceilf(sqrtf((float)(233 * 233 - dy * dy)));
+  *x = CX - half; *w = 2 * half;
+  *y = top; *h = 466 - top;
+}
+static void uiNavStripFill() {
+  for (int y = uiNavStripTop(); y < 466; y++) {
+    // r 231: the screens' own disc (fillCircle(CX, CY, 231)), so the strip
+    // never puts ink past the glass edge (layout_test: nothing beyond r 232.5)
+    int dy = y - CY, c2 = 231 * 231 - dy * dy;
+    if (c2 <= 0) continue;
+    int hw = (int)ceilf(sqrtf((float)c2));
+    gfx->drawFastHLine(CX - hw, y, 2 * hw, UI_INK);
+  }
+}
+// v13p: rows HOME_ROWS .. the strip's top: the scene's last SCENE_EXT_BAND
+// rows mirrored back and forth (no seam where a band repeats), blended toward
+// UI_INK more with every row so the last one meets the strip's ink. Opaque, a
+// cover for fbOp like the scene copy above it.
+#define SCENE_EXT_BAND 20
+int sceneExtSrcRow(int k) {          // the scene row that extension row k mirrors
+  int m = k % (2 * SCENE_EXT_BAND);
+  return HOME_ROWS - 1 - (m < SCENE_EXT_BAND ? m : 2 * SCENE_EXT_BAND - 1 - m);
+}
+int sceneExtAlpha(int k, int n) {    // of 16, toward UI_INK: 1 on the first row, 16 on the last
+  return n <= 1 ? 16 : 1 + (15 * k + (n - 2) / 2) / (n - 1);
+}
+void sceneExtendToStrip(int i) {
+  uint16_t *fb = gfx->getFramebuffer();
+  int top = HOME_ROWS, n = uiNavStripTop() - HOME_ROWS;
+  if (!fb || n <= 0) return;
+  fbOp(0, top, HOME_W, n, 24, (uint32_t)i, (uint32_t)n, true);
+  for (int k = 0; k < n; k++) {
+    const uint16_t *src = fb + (size_t)sceneExtSrcRow(k) * HOME_W;
+    uint16_t *dst = fb + (size_t)(top + k) * HOME_W;
+    int a = sceneExtAlpha(k, n);
+    for (int x = 0; x < HOME_W; x++) dst[x] = uiBlend16(src[x], UI_INK, a);
+  }
+  gFbDirectWr += (uint32_t)HOME_W * n;
+  gFbDirectRd += (uint32_t)HOME_W * n;
+}
+// v13c: a ring screen's own title said the same as the name over the dots
+// (PARTY / PARTY 0/6, WILD / WILD, SHOP / MART, GYMS, DEX / POKEDEX): the
+// strip is the only name. Not on home (its header is the pet's name, not the
+// place) and not on ME, whose title is the button that opens the keyboard to
+// rename the trainer.
+// v13d (D1): the home tray -- the panel under the care row -- is the night
+// tray in EVERY scene, so it and the dark strip read as one band; by day it
+// was cream and the ink strip sat on it with a seam. The tray is drawn as if
+// at night (gNight set around it), so its labels, rims and disabled ink are
+// the night set that is already contrast-tested there.
+bool uiHomeTrayDark() { return true; }
+bool uiNavTitleOff() {
+  return uiNavRing() && uiCurrentScreen() != SCR_MAIN && uiCurrentScreen() != SCR_PLAYER;
+}
+static uint16_t *gNavOld = nullptr;   // the frame before the swipe
+static uint32_t gNavSlideAt = 0, gNavPeekAt = 0;   // when each began
+static bool gNavSliding = false, gNavPeeking = false;
+static int8_t gNavSlideDir = 0, gNavFrom = -1;
+static float uiNavSlideP() {
+  if (!gNavSliding) return 1.0f;
+  uint32_t e = millis() - gNavSlideAt;
+  if (e >= NAV_SLIDE_MS) return 1.0f;
+  float p = e / (float)NAV_SLIDE_MS;
+  return 1.0f - (1.0f - p) * (1.0f - p);    // ease out
+}
+// I2 (v13e): a sideways swipe on an INSIDE screen nudges the content
+// NAV_NUDGE_PX the way the finger went (NAV_NUDGE_OUT_MS), springs it back by
+// NAV_NUDGE_MS, and pulses BACK in the strip (inverted) for that time: "not
+// this way -- that way". The deny sound still plays. Nothing moves screens.
+#define NAV_NUDGE_PX 12
+#define NAV_NUDGE_OUT_MS 60
+#define NAV_NUDGE_MS 250
+static uint32_t gNavNudgeAt = 0;
+static int8_t gNavNudgeDir = 0;
+static bool gNavNudging = false;
+void uiNavNudge(int dir) {
+  gNavNudgeAt = millis(); gNavNudging = true;
+  gNavNudgeDir = (int8_t)(dir < 0 ? -1 : 1);
+  galleryDirty = true;   // the grid only redraws when dirty
+}
+bool uiNavPulse() { return gNavNudging && (uint32_t)(millis() - gNavNudgeAt) < NAV_NUDGE_MS; }
+// The emulator's tap audit reports a nudge like the refused-back hint: as the
+// answer to a refused swipe, hidden from "did the screen change".
+void uiNavNudgeCancel() { gNavNudging = false; }
+// The content's offset now, in px, signed the way the finger went.
+int uiNavNudgeOffset() {
+  if (!uiNavPulse()) return 0;
+  uint32_t e = millis() - gNavNudgeAt;
+  float k;
+  if (e < NAV_NUDGE_OUT_MS) k = e / (float)NAV_NUDGE_OUT_MS;
+  else { float q = 1.0f - (e - NAV_NUDGE_OUT_MS) / (float)(NAV_NUDGE_MS - NAV_NUDGE_OUT_MS); k = q * q; }   // ease back
+  return gNavNudgeDir * (int)(NAV_NUDGE_PX * k + 0.5f);
+}
+// v13g (USE BAR, option B): the first refused sideways swipes on an inside
+// screen also SAY where the way out is. The nudge and BACK's pulse (I2) answer
+// "not this way"; the board test found that does not say "use the bar". So
+// for the first BAR_HINT_MAX refusals after a boot a toast rises above the
+// strip -- "SWIPE DOWN OR TAP", uiDrawNavHint's ink toast -- with a hand
+// pointing down at BACK, for BAR_HINT_MS, then sinks back into the strip.
+// The count is RAM only, never saved: it comes back each boot. It is a
+// picture, not a control: it takes no taps (BACK under it still answers), and
+// any tap puts it away.
+#define BAR_HINT_MAX 3
+#define BAR_HINT_MS 1500
+#define BAR_HINT_IN_MS 150      // rises out of the strip
+#define BAR_HINT_OUT_MS 250     // sinks back into it
+#define BAR_HINT_H 32
+#define BAR_HINT_GAP 62         // toast bottom to the strip's top: room for the hand
+static uint8_t gBarHintCount = 0;
+static uint32_t gBarHintAt = 0;
+static bool gBarHintOn = false;
+// the refused sideways swipe on an inside screen: nudge, pulse, and maybe the hint
+void uiNavRefuseSideways(int dir) {
+  uiNavNudge(dir);
+  if (gBarHintCount < BAR_HINT_MAX) {
+    gBarHintCount++;
+    gBarHintAt = millis(); gBarHintOn = true;
+    galleryDirty = true;
+  }
+}
+bool uiBarHintShowing() {
+  if (!gBarHintOn) return false;
+  if ((uint32_t)(millis() - gBarHintAt) >= BAR_HINT_MS || !uiNavBackShown()) { gBarHintOn = false; galleryDirty = true; return false; }
+  return true;
+}
+void uiBarHintDismiss() { gBarHintOn = false; }
+uint8_t uiBarHintCount() { return gBarHintCount; }
+void uiBarHintReset() { gBarHintCount = 0; gBarHintOn = false; }   // tests: a fresh boot
+uint32_t uiBarHintMs() { return BAR_HINT_MS; }
+uint32_t uiBarHintAge() { return gBarHintOn ? (uint32_t)(millis() - gBarHintAt) : 0; }   // tests: how long it has shown
+// Where the toast sits at rest (the strip's top minus the gap), for the tests
+void uiBarHintRect(int *x, int *y, int *w, int *h) {
+  const char *s = T(S_NAV_USE_BAR);
+  *w = (int)strlen(s) * 12 + 28; *h = BAR_HINT_H;
+  *x = CX - *w / 2; *y = uiNavStripTop() - BAR_HINT_GAP - BAR_HINT_H;
+}
+// drawTapHint's hand, upside down: the fingertip at (tx, ty) pointing DOWN,
+// the fist above it. Every rect of drawTapHint mirrored about ty.
+static void drawTapHintDown(int tx, int ty, bool down) {
+  int y = ty - (down ? 0 : 8);
+  if (down) {
+    gfx->drawCircle(tx, ty, 16, UI_WHITE);
+    gfx->drawCircle(tx, ty, 17, UI_WHITE);
+    gfx->drawCircle(tx, ty, 18, UI_INK);
+  }
+  auto rr = [&](int x, int a, int w, int h, int r, uint16_t c) { gfx->fillRoundRect(x, y - a - h, w, h, r, c); };
+  rr(tx - 8, -2, 16, 40, 8, UI_INK);
+  rr(tx - 10, 22, 46, 40, 12, UI_INK);
+  rr(tx - 22, 30, 18, 14, 7, UI_INK);
+  rr(tx - 6, 0, 12, 36, 6, UI_WHITE);
+  rr(tx - 8, 24, 42, 36, 10, UI_WHITE);
+  rr(tx - 20, 32, 14, 10, 5, UI_WHITE);
+  for (int k = 0; k < 2; k++) gfx->drawFastVLine(tx + 8 + k * 11, y - 28 - 12, 12, UI_INK);
+}
+
+// v13k (NAVSYS 4c): GROW. The tapped cell of a two-way choice grows into the
+// page it opens, in its own colour, and the page's content fades in through
+// that colour -- the same screen swapping in place, not a new screen sliding
+// in. BACK runs it the other way: the page shrinks back into its cell. Rows
+// above the strip only (the strip is the new screen's, at once). Taps and
+// swipes are ignored while it runs (uiGrowBusy).
+static uint32_t gGrowAt = 0;
+static bool gGrowing = false, gGrowShrink = false;
+static int16_t gGrowCell[4];
+static uint16_t gGrowCol = 0;
+#define GROW_PAGE_X 52      // the page the cell grows to: the glass's square,
+#define GROW_PAGE_Y 30      //   rounded, clipped to the disc
+#define GROW_PAGE_W 362
+#define GROW_PAGE_H 362
+#define GROW_PAGE_R 56
+#define GROW_SPLIT 0.6f     // the first 60% grows, the rest fades the colour out
+float uiGrowP() {
+  if (!gGrowing) return 1.0f;
+  uint32_t e = millis() - gGrowAt;
+  return e >= CHOICE_GROW_MS ? 1.0f : e / (float)CHOICE_GROW_MS;
+}
+bool uiGrowBusy() { return gGrowing && uiGrowP() < 1.0f; }
+void uiGrowCancel() { gGrowing = false; }   // tests: a fresh state, as uiNavNudgeCancel()
+// Before the state change: keep the frame on the glass, and the cell to grow
+// out of (or shrink into) with its colour.
+void uiGrowStart(int cell, uint16_t col, bool shrink) {
+  if (!gNavOld) gNavOld = (uint16_t *)ps_malloc((size_t)466 * 466 * 2);
+  uint16_t *fb = gfx->getFramebuffer();
+  if (!gNavOld || !fb) return;
+  memcpy(gNavOld, fb, (size_t)466 * 466 * 2);
+  int x, y, w, h; choiceCellRect(cell, &x, &y, &w, &h);
+  gGrowCell[0] = x; gGrowCell[1] = y; gGrowCell[2] = w; gGrowCell[3] = h;
+  gGrowCol = col; gGrowShrink = shrink;
+  gGrowAt = millis(); gGrowing = true;
+  galleryDirty = true;
+}
+// Is (x, y) inside the rounded rect?
+static bool uiInRR(int x, int y, int rx, int ry, int rw, int rh, int r) {
+  if (x < rx || y < ry || x >= rx + rw || y >= ry + rh) return false;
+  int cx = x < rx + r ? rx + r : x >= rx + rw - r ? rx + rw - r - 1 : x;
+  int cy = y < ry + r ? ry + r : y >= ry + rh - r ? ry + rh - r - 1 : y;
+  int dx = x - cx, dy = y - cy;
+  return dx * dx + dy * dy <= r * r;
+}
+// The grow at time p (0..1), as the frame to show. The page's content P is the
+// new frame growing, the old one shrinking; the base B is what it grows over.
+static void uiGrowCompose(uint16_t *fb, float p) {
+  static uint16_t row[466];
+  float t = gGrowShrink ? 1.0f - p : p;          // shrink = the grow backwards
+  int top = uiNavStripTop();
+  fbOpUnknown(0, 0, 466, top);
+  int rx, ry, rw, rh, rr;
+  bool fade = t >= GROW_SPLIT;
+  if (!fade) {
+    float q = t / GROW_SPLIT; q = 1.0f - (1.0f - q) * (1.0f - q);   // ease out
+    rx = gGrowCell[0] + (int)((GROW_PAGE_X - gGrowCell[0]) * q);
+    ry = gGrowCell[1] + (int)((GROW_PAGE_Y - gGrowCell[1]) * q);
+    rw = gGrowCell[2] + (int)((GROW_PAGE_W - gGrowCell[2]) * q);
+    rh = gGrowCell[3] + (int)((GROW_PAGE_H - gGrowCell[3]) * q);
+    rr = 16 + (int)((GROW_PAGE_R - 16) * q);
+  } else {
+    rx = GROW_PAGE_X; ry = GROW_PAGE_Y; rw = GROW_PAGE_W; rh = GROW_PAGE_H; rr = GROW_PAGE_R;
+  }
+  // the colour's weight over the content while it fades (of 16)
+  int a = fade ? (int)(16.0f * (1.0f - (t - GROW_SPLIT) / (1.0f - GROW_SPLIT)) + 0.5f) : 16;
+  for (int y = 0; y < top; y++) {
+    uint16_t *r = fb + y * 466;
+    memcpy(row, r, sizeof row);
+    const uint16_t *old = gNavOld + y * 466;
+    // the growing page's content and what it grows over
+    const uint16_t *P = gGrowShrink ? old : row, *B = gGrowShrink ? row : old;
+    int dy = y - CY, c2 = 231 * 231 - dy * dy;
+    int hw = c2 > 0 ? (int)sqrtf((float)c2) : -1;
+    for (int x = 0; x < 466; x++) {
+      if (hw < 0 || x < CX - hw || x > CX + hw) { r[x] = row[x]; continue; }   // off the glass
+      bool in = uiInRR(x, y, rx, ry, rw, rh, rr);
+      if (!fade) {
+        if (!in) { r[x] = B[x]; continue; }
+        bool rim = !uiInRR(x, y, rx + 2, ry + 2, rw - 4, rh - 4, rr > 2 ? rr - 2 : 0);
+        r[x] = rim ? UI_INK : gGrowCol;
+      } else {
+        r[x] = in ? uiBlend16(P[x], gGrowCol, a) : P[x];
+      }
+    }
+  }
+}
+
+// A nav animation is running: loop() draws at NAV_ANIM_FRAME_MS until it ends.
+bool uiNavAnimating() { return (gNavSliding && uiNavSlideP() < 1.0f) || gNavPeeking || gNavNudging || uiBarHintShowing() || uiGrowBusy() || uiSwapShaking(); }
+// onSwipe(), just before it changes tile: keep the outgoing frame to slide
+void uiNavSlideStart(int from, int dir) {
+  if (!gNavOld) gNavOld = (uint16_t *)ps_malloc((size_t)466 * 466 * 2);
+  uint16_t *fb = gfx->getFramebuffer();
+  if (!gNavOld || !fb) return;
+  memcpy(gNavOld, fb, (size_t)466 * 466 * 2);
+  gNavSlideAt = millis(); gNavSliding = true;
+  gNavSlideDir = (int8_t)dir; gNavFrom = (int8_t)from;
+  gNavPeekDue = false; gNavPeeking = false;   // a child who swipes needs no hint
+}
+static void uiNavHand(int x, int y) {
+  // a hand pointing the way to swipe (left), from primitives: a palm, the
+  // index finger out to the left, the other fingers folded under it; white
+  // with a 2 px ink rim so it reads on any scene. (x, y) is the fingertip.
+  gfx->fillRoundRect(x - 2, y - 9, 40, 18, 9, UI_INK);        // index finger
+  gfx->fillRoundRect(x + 22, y - 13, 34, 40, 12, UI_INK);     // palm
+  gfx->fillRoundRect(x + 14, y + 7, 22, 14, 7, UI_INK);       // folded fingers
+  gfx->fillRoundRect(x, y - 7, 36, 14, 7, UI_WHITE);
+  gfx->fillRoundRect(x + 24, y - 11, 30, 36, 10, UI_WHITE);
+  gfx->fillRoundRect(x + 16, y + 9, 18, 10, 5, UI_WHITE);
+}
+// Called by tpFlush() before anything reaches the panel: the slide and the
+// peek move the finished frame sideways. Each move is reported to fbOp as an
+// unknown writer, so every tile it touches is resent.
+void uiNavCompose() {
+  uint16_t *fb = gfx->getFramebuffer();
+  if (!fb) return;
+  if (gGrowing) {                    // v13k: the grow / shrink (NAVSYS 4c)
+    float gp = uiGrowP();
+    if (gp < 1.0f && gNavOld) { uiGrowCompose(fb, gp); return; }
+    gGrowing = false;
+    fbOpUnknown(0, 0, 466, 466);     // the settled frame, whole
+  }
+  static uint16_t row[466];
+  float p = uiNavSlideP();
+  if (gNavSliding && p < 1.0f && gNavOld) {
+    int off = (int)((1.0f - p) * 466 + 0.5f), dir = gNavSlideDir;
+    fbOpUnknown(0, 0, 466, 466);
+    for (int y = 0; y < 466; y++) {
+      uint16_t *r = fb + y * 466;
+      memcpy(row, r, sizeof row);
+      // v13c: one round mask over both pages. Each page is a disc on black,
+      // so sliding the two squares side by side showed their black corners
+      // between them (17% of the glass mid-swipe, v13b gate). A page's
+      // pixel outside its disc reads as the disc's own edge on that row, so
+      // the two pages meet edge to edge and the glass never shows black.
+      int dy = y - CY, c2 = NAV_PAGE_R * NAV_PAGE_R - dy * dy;
+      int hw = c2 > 0 ? (int)sqrtf((float)c2) : 0;
+      int xl = CX - hw, xr = CX + hw;
+      if (xl < 0) xl = 0;
+      if (xr > 465) xr = 465;
+      for (int x = 0; x < 466; x++) {
+        int sx = x + dir * off;    // the new frame comes in from the side the finger left
+        if (sx >= 0 && sx < 466) {
+          r[x] = row[sx < xl ? xl : sx > xr ? xr : sx];
+        } else {
+          int ox = sx - dir * 466;
+          r[x] = gNavOld[y * 466 + (ox < xl ? xl : ox > xr ? xr : ox)];
+        }
+      }
+    }
+    return;
+  }
+  if (p >= 1.0f) gNavSliding = false;
+  if (gNavNudging) {
+    // the rows above the strip move; the strip (and its pulsing BACK) stays.
+    // Outside the page disc a row shows the disc's own edge colour, as the
+    // slide does, so the glass never shows black at the side it left.
+    int off = uiNavNudgeOffset();
+    if (!uiNavPulse()) gNavNudging = false;
+    galleryDirty = true;     // one more whole frame: the grid at rest
+    if (off) {
+      int top = uiNavStripTop();
+      fbOpUnknown(0, 0, 466, top);
+      for (int y = 0; y < top; y++) {
+        uint16_t *r = fb + y * 466;
+        memcpy(row, r, sizeof row);
+        int dy = y - CY, c2 = NAV_PAGE_R * NAV_PAGE_R - dy * dy;
+        int hw = c2 > 0 ? (int)sqrtf((float)c2) : 0;
+        int xl = CX - hw, xr = CX + hw;
+        if (xl < 0) xl = 0;
+        if (xr > 465) xr = 465;
+        for (int x = 0; x < 466; x++) {
+          int sx = x - off;
+          r[x] = row[sx < xl ? xl : sx > xr ? xr : sx];
+        }
+      }
+    }
+  }
+  if (gNavPeekDue && !gNavPeeking && uiCurrentScreen() == SCR_MAIN && !uiTileCovered()) {
+    gNavPeekAt = millis(); gNavPeeking = true;
+  }
+  if (gNavPeeking) {
+    uint32_t e = millis() - gNavPeekAt;
+    if (e >= NAV_PEEK_MS || uiCurrentScreen() != SCR_MAIN) { gNavPeeking = false; gNavPeekDue = false; return; }
+    float q = e / (float)NAV_PEEK_MS;
+    int off = (int)(NAV_PEEK_PX * sinf(3.14159f * q) + 0.5f);
+    if (off > 0) {
+      fbOpUnknown(0, 0, 466, 466);
+      for (int y = 0; y < 466; y++) {
+        // each row moves left inside the glass, and the next screen's edge
+        // (its page, behind a 2 px ink edge) fills the last `off` px before
+        // the rim, so the peek is ON the round glass, not past it
+        int dy = y - CY, c2 = 231 * 231 - dy * dy;
+        if (c2 <= off * off) continue;
+        int xr = CX + (int)sqrtf((float)c2);
+        if (xr > 466) xr = 466;
+        uint16_t *r = fb + y * 466;
+        memmove(r, r + off, (xr - off) * 2);
+        for (int x = xr - off; x < xr; x++) r[x] = x < xr - off + 2 ? UI_INK : UI_BG_DAY;
+      }
+    }
+    // the hand draws the swipe: right to left, across the glass's right side
+    uiNavHand(360 - (int)(80 * q), 230);
+  }
+}
+
 // The tile axis, drawn on every screen that is on it. Five bound gestures that
 // nothing on the panel mentions is precisely how Johto and Hoenn came to be
 // built, reachable and completely invisible; an axis nobody can see is that
 // same mistake one level up.
 static bool uiTileCovered();   // defined with the nav tabs below
 bool uiNavBackShown();
+// the ring: a stop on the swipe axis, with nothing drawn over it
+static bool uiNavRing() {
+  if (uiTileIndex() < 0 || uiTileCovered()) return false;
+  switch (uiCurrentScreen()) {
+    case SCR_MAIN: case SCR_PLAYER: case SCR_PARTY: case SCR_EXPLORE:
+    case SCR_MART: case SCR_GYMPICK: case SCR_DEXPICK:
+      return true;
+    default:
+      return false;
+  }
+}
+// The ring strip's name for tile t: the tile's own word, and on a screen with
+// side tabs, the page ("ME 1/8").
+// v13p3 (Brian, 2026-12-15: "Page only"): the bar's n/N is ALWAYS the page,
+// never a count. "PARTY 3/6" and "GYMS 0/56" (v13e-v13p) read like the
+// "BOX 1/3" beside them, so a kid took 3/6 for a page. The counts live on the
+// screens now: the party's six circles show 3/6 (three filled, three empty)
+// and the GYM button carries the badges (renderGymChoice); the Pokedex
+// chooser's rows carry each region's count. A screen with one page says its
+// word alone (v13p3_test section 1).
+// ME's title is already the trainer's name (the rename button), so its strip
+// says ME: one name per place (avatar_test counts the name once).
+const char *uiNavStripName(int t) {
+  if (t == uiTileIndex() && uiTabPos(nullptr, nullptr))
+    return uiTabBarName(t == TILE_PLAYER ? T(S_TAB_ME) : t == TILE_COUNT - 1 ? T(S_TAB_DEX) : uiTileTabName(t));
+  if (t == TILE_PLAYER) return T(S_TAB_ME);
+  if (t == TILE_PET && pet.isEgg()) return T(S_EGG_HDR);   // v13f: the egg's one name
+  if (t == TILE_COUNT - 1) return T(S_TAB_DEX);
+  return uiTileTabName(t);
+}
+// v13p3 (Brian: "Hide dots on paged screens"): while the bar shows a page
+// number the seven ring dots go -- two n/N-ish things in one strip read as
+// one. A one-page ring screen keeps them. The draw and v13p3_test both ask.
+bool uiTileDotsShown() {
+  int t = uiTileIndex();
+  if (t < 0 || !uiNavRing()) return false;
+  return !uiTabPos(nullptr, nullptr);
+}
+// Where ring dot i sits (its centre), for the draw and the tests.
+void uiTileDotCenter(int i, int *x, int *y) {
+  *x = CX - (TILE_COUNT - 1) * NAV_DOT_PITCH / 2 + i * NAV_DOT_PITCH;
+  *y = NAV_DOT_Y;
+}
 void uiDrawTileDots() {
   int t = uiTileIndex();
   if (t < 0) return;
-  uint16_t ink = uiChromeInk();
-  // The axis label shares its band with the egg's region pill, so on the egg
-  // screen the dots alone carry the axis. The EVOLVE offer takes the label's
-  // AND the dots' band -- it is the one thing on the screen that matters then,
-  // and the glass is too narrow there for both.
-  bool evoCta = t == TILE_PET && !pet.isEgg() && pet.wantEvolveButton();
-  if (evoCta) return;
-  // Where the BACK pill is, the dots would sit inside its hit rect, and the
-  // side tabs already name both neighbours: the pill takes the band (v11b).
-  if (uiNavBackShown()) return;
-  // The neighbours are named by the side tabs now (v11), each on the side its
-  // tap goes to; the old "< PARTY  EXPLORE >" line put both names in the
-  // middle. What is left to say here is where you ARE: the pet tile has no
-  // title of its own, so it gets one.
-  if (t == TILE_PET && !pet.isEgg() && !uiTileCovered()) {   // not peeking out under a dialog
-    const char *here = uiTileTabName(t);
-    gfx->setTextColor(ink);
+  // The strip keeps its name and dots on an evolve-ready home (v13f); the
+  // EVOLVE pill lives above the creature (v13g).
+  if (!uiNavRing()) return;   // inside screens draw BACK in the strip instead
+  // On the ink strip, as watchOS keeps its page dots legible over any page:
+  // on the cream pages bare track dots measured 1.30:1 (PARTY) and on WILD's
+  // scene 2.94:1. The name is cream on ink (12.7:1), the active dot cream.
+  uiNavStripFill();
+  {
+    // v13f: the egg's strip names it too (EGG), where its title used to be. Its
+    // strip starts under the region pill (y 410), so the name sits 2 px lower
+    const char *here = uiNavStripName(t);
+    gfx->setTextColor(UI_BG_DAY);
     gfx->setTextSize(2);
-    gfx->setCursor(CX - (int)strlen(here) * 6, 414);
+    gfx->setCursor(CX - (int)strlen(here) * 6, pet.isEgg() ? NAV_NAME_Y + 2 : NAV_NAME_Y);
     gfx->print(here);
   }
+  if (!uiTileDotsShown()) return;   // v13p3: a paged screen's bar has its page instead
+  const int pitch = NAV_DOT_PITCH;
   for (int i = 0; i < TILE_COUNT; i++) {
-    int x = CX - (TILE_COUNT - 1) * 13 + i * 26;
-    if (i == t) gfx->fillRoundRect(x - 9, TILE_DOT_Y - 3, 18, 7, 3, ink);
-    else gfx->fillCircle(x, TILE_DOT_Y, 3, UI_TRACK);
+    int x, y; uiTileDotCenter(i, &x, &y);
+    if (i != t) gfx->fillCircle(x, y, 3, NAV_DOT_OFF);
   }
+  // the active dot glides from the tile you left to this one
+  float p = uiNavSlideP();
+  float at = (gNavSliding && gNavFrom >= 0) ? gNavFrom + (t - gNavFrom) * p : (float)t;
+  int ax = CX - (TILE_COUNT - 1) * pitch / 2 + (int)(at * pitch + 0.5f);
+  gfx->fillRoundRect(ax - 8, NAV_DOT_Y - 3, 16, 7, 3, UI_BG_DAY);
 }
 
 // The arc scrollbar, at 2-4 o'clock, replacing the dot rows the paged screens
 // used to carry. A straight bar is at its thinnest exactly where a list is
 // longest, and dots show position without showing extent. Both this and the
 // rim drag read uiRimTarget(), so they cannot disagree about where you are.
+// v13f: a screen with visible page TABS shows no scrollbar arc: the tabs are
+// the pager (the box, v13e paging A). The rim DRAG stays live there as a
+// shortcut through uiRimTarget(); only the drawing goes. Every other paged
+// screen keeps its arc -- it has no tabs.
+// v13k: ME too (NAVSYS 1 = A, the same tabs).
+// v13k R1: the screens that page with the side tabs (and so draw no rim arc
+// and take no rim drag). The gym ladder keeps its arc for rows 6-8 (a
+// different job: its tabs move the region).
+// v13k round 4 (Brian: "Redesign now"): the team picker (and the LINK one)
+// and the battle bag were redesigned to fit them, and joined.
+bool uiPageTabsShown() {
+  switch (uiCurrentScreen()) {
+    case SCR_BOX: case SCR_PLAYER: case SCR_GALLERY: case SCR_MART:
+    case SCR_DEXPICK: case SCR_REGION: case SCR_PICK: return true;
+    case SCR_BATTLE: return btlBagSheetUp();
+    default: return false;
+  }
+}
+bool uiRimBarShown() { return !uiPageTabsShown() && uiRimPages() >= 2; }
 void uiDrawRimBar() {
+  if (!uiRimBarShown()) return;
   uint8_t n = uiRimPages();
   if (n < 2) return;
   uint8_t p = uiRimPage();
@@ -4256,32 +5514,27 @@ void uiChrome() {
   uiDrawNav();
 }
 
-// ---------- visible navigation (v11) ----------
+// ---------- visible navigation (v11, nav B since v13e) ----------
 //
-// Every gesture has a visible TAP TWIN, so nothing on the panel has to be
-// known in advance:
+// v11 gave every gesture a visible TAP TWIN: side tabs at 9 and 3 o'clock for
+// the horizontal swipe, and the BACK pill at 6 for the swipe down. Nav B
+// (v13e, Brian's pick) dropped the side tabs: the ring screens show their
+// place on the dots in the bottom strip and are swiped, and the strip on an
+// inside screen IS the BACK twin. It is drawn by uiChrome() and answered by
+// uiNavTap() at the very top of onTap(); both ask uiNavBackShown(), and the
+// tap calls onSwipeV() itself, so it does exactly what the swipe does.
 //
-//   side tabs at 9 and 3 o'clock  == a horizontal swipe along the tile axis
-//   the BACK pill at 6 o'clock    == a swipe down
-//
-// They are drawn by uiChrome() and answered by uiNavTap() at the very top of
-// onTap(), and both ask the SAME two predicates below -- a tab that is drawn is
-// a tab that answers, and nothing else does. The tap calls onSwipe()/onSwipeV()
-// itself, so it does exactly what the swipe does and cannot drift from it.
-//
-// The BACK pill is the ONLY tap that exits. A tap that misses every control
+// BACK is the ONLY tap that exits. A tap that misses every control
 // does nothing (it used to back out of the player card, the gym ladder, the
 // Mart, the pet card and the pickers -- a fumbled badge threw you out).
 
-// The short name each tile goes by on a tab. Five characters at most, so it
-// fits the tab at size 2 in every language (i18n_test holds that).
+// The short name each tile goes by (the ring strip's word). Five characters at
+// most, as when it sat on a side tab (i18n_test holds that).
 static const uint16_t TILE_TAB_NAME[TILE_COUNT] = {
   S_TAB_ME, S_TAB_PARTY, S_TAB_HOME, S_TAB_WILD, S_TAB_SHOP, S_TAB_GYM, S_TAB_DEX,
 };
-// One name per place: a tab's word is in the title of the screen it opens
-// (tile_test walks TILE[] and checks it on the rendered text). The player's
-// tile is titled with the trainer's name, so its tab says that name: the first
-// five letters, or four and a dot when it is longer.
+// The player's tile is titled with the trainer's name, so its name is that
+// name: the first five letters, or four and a dot when it is longer.
 #define NAV_TAB_CHARS 5
 const char *uiTileTabName(int i) {
   if (i == TILE_PLAYER) {
@@ -4294,21 +5547,11 @@ const char *uiTileTabName(int i) {
   }
   return (i >= 0 && i < TILE_COUNT) ? T((StrId)TILE_TAB_NAME[i]) : "";
 }
-// The drawn tab (inside its hit rect), and the 2 px border drawn inside that.
+// The side-tab SHAPE (v11), kept for the box's page tabs (v13e): the drawn
+// tab inside its hit rect.
 void uiNavTabDrawnRect(int dir, int *x, int *y, int *w, int *h) {
   *x = dir < 0 ? NAV_TAB_DX : 466 - NAV_TAB_DX - NAV_TAB_DW;
   *y = NAV_TAB_DY; *w = NAV_TAB_DW; *h = NAV_TAB_DH;
-}
-#define NAV_TAB_BORDER 2
-int uiNavTabBorder() { return NAV_TAB_BORDER; }
-// The tab label's ink box: size 2, on a 12 px pitch, or 11 px for five letters
-// so they keep 3 px of padding inside the drawn tab's 2 px border.
-void uiNavTabLabelBox(int dir, const char *name, int *x, int *w, int *pitch) {
-  int tx = dir < 0 ? NAV_TAB_DX : 466 - NAV_TAB_DX - NAV_TAB_DW;
-  int n = (int)strlen(name);
-  *pitch = n >= 5 ? 11 : 12;
-  *w = n ? (n - 1) * *pitch + 10 : 0;      // a size-2 glyph is 10 px of ink
-  *x = tx + (NAV_TAB_DW - *w) / 2;
 }
 
 // Something drawn OVER a tile -- a sheet, a dialog, a tray -- owns the screen
@@ -4316,16 +5559,6 @@ void uiNavTabLabelBox(int dir, const char *name, int *x, int *w, int *pitch) {
 static bool uiTileCovered() {
   return partyDetail || partyPick || galleryDetail || martConfirmItem || releaseConfirm ||
          pet.ceremony || choiceKind || feedMenuUntil || menuOpen;
-}
-
-// The side tabs: on every tile screen, and only where there IS a neighbour.
-// dir is -1 for the left tab (the previous tile), +1 for the right one.
-bool uiNavTabShown(int dir) {
-  if (pet.awaitingStarter()) return false;
-  int t = uiTileIndex();
-  if (t < 0 || uiTileCovered()) return false;
-  int n = t + dir;
-  return n >= 0 && n < TILE_COUNT;
 }
 
 // The screens a BACK pill takes you out of. Stated as what is ALLOWED, never as
@@ -4341,6 +5574,7 @@ bool uiConfirmUp() {
 
 bool uiNavBackShown() {
   if (pet.awaitingStarter() || uiConfirmUp()) return false;
+  if (uiNavRing()) return false;   // a ring screen has its name and dots instead
   if (partyPick && !partyDetail) return false;   // its red LET GO button is the way out
   switch (uiCurrentScreen()) {
     case SCR_PLAYER: case SCR_AVPICK: case SCR_PARTY: case SCR_BOX:
@@ -4348,14 +5582,21 @@ bool uiNavBackShown() {
     case SCR_DEXPICK: case SCR_GALLERY: case SCR_CARD: case SCR_MOVEPICK:
     case SCR_BAGSCR: case SCR_CLOCK: case SCR_PICK: case SCR_LAN:
     case SCR_MENU: case SCR_TRAIN:
+    case SCR_WIN:     // v13k (R5): the result's strip, BACK + where it goes
       return true;
     default:
       return false;
   }
 }
 
+// The side tab's HIT rect -- since v13e the box's page tabs: 100 x 110 at the
+// rim (x 0..99 / 366..465, y 174..283), the size the signed-off mock gave it,
+// clear of the slot discs (the ring's left column starts at x 101).
+#define PAGE_TAB_W 100
+#define PAGE_TAB_H 110
+int uiPageTabHitH() { return PAGE_TAB_H; }
 void uiNavTabRect(int dir, int *x, int *y, int *w, int *h) {
-  *x = dir < 0 ? 0 : 466 - NAV_TAB_W; *y = NAV_TAB_Y; *w = NAV_TAB_W; *h = NAV_TAB_H;
+  *x = dir < 0 ? 0 : 466 - PAGE_TAB_W; *y = CY - PAGE_TAB_H / 2 + 1; *w = PAGE_TAB_W; *h = PAGE_TAB_H;
 }
 void uiNavBackRect(int *x, int *y, int *w, int *h) {
   *x = NAV_BACK_X; *y = NAV_BACK_Y; *w = NAV_BACK_W; *h = NAV_BACK_H;
@@ -4363,25 +5604,22 @@ void uiNavBackRect(int *x, int *y, int *w, int *h) {
 static bool uiInRect(int16_t px, int16_t py, int x, int y, int w, int h) {
   return px >= x && px < x + w && py >= y && py < y + h;
 }
-int uiNavTabAt(int16_t x, int16_t y) {
-  for (int dir = -1; dir <= 1; dir += 2) {
-    int rx, ry, rw, rh;
-    uiNavTabRect(dir, &rx, &ry, &rw, &rh);
-    if (uiNavTabShown(dir) && uiInRect(x, y, rx, ry, rw, rh)) return dir;
-  }
-  return 0;
+// I2 (v13e): BACK is the whole strip -- every point of it on the glass -- plus
+// the old finger column above its middle (x 167..299 from y 372), so the
+// target stays >= 94 px tall where the glass leaves the strip only 60.
+bool uiNavStripAt(int16_t x, int16_t y) {
+  if (y < uiNavStripTop() || y > 465) return false;
+  int dx = x - CX, dy = y - CY;
+  return dx * dx + dy * dy <= 233 * 233;
 }
 bool uiNavBackAt(int16_t x, int16_t y) {
   int rx, ry, rw, rh;
   uiNavBackRect(&rx, &ry, &rw, &rh);
-  return uiNavBackShown() && uiInRect(x, y, rx, ry, rw, rh);
+  return uiNavBackShown() && (uiInRect(x, y, rx, ry, rw, rh) || uiNavStripAt(x, y));
 }
 
-// The tap twins. onSwipe(dir) moves the CONTENT with the finger, so the left
-// tab (the previous tile) is a swipe to the right.
+// The tap twin: BACK is a swipe down.
 bool uiNavTap(int16_t x, int16_t y) {
-  int tab = uiNavTabAt(x, y);
-  if (tab) { onSwipe(-tab); return true; }
   if (uiNavBackAt(x, y)) { onSwipeV(1); return true; }
   return false;
 }
@@ -4415,81 +5653,163 @@ void uiDrawNavHint() {
   gfx->print(s);
 }
 
-static void uiDrawNavTab(int dir) {
-  int t = uiTileIndex();
-  const char *name = uiTileTabName(t + dir);
-  int x = dir < 0 ? NAV_TAB_DX : 466 - NAV_TAB_DX - NAV_TAB_DW;
-  gfx->fillRoundRect(x, NAV_TAB_DY, NAV_TAB_DW, NAV_TAB_DH, 16, UI_BG_DAY);
-  gfx->drawRoundRect(x, NAV_TAB_DY, NAV_TAB_DW, NAV_TAB_DH, 16, UI_INK);
-  gfx->drawRoundRect(x + 1, NAV_TAB_DY + 1, NAV_TAB_DW - 2, NAV_TAB_DH - 2, 15, UI_INK);
-  // the arrow points the way the tap goes, and the name says where
-  int ax = x + NAV_TAB_DW / 2, ay = NAV_TAB_DY + 22;
-  if (dir < 0) gfx->fillTriangle(ax - 10, ay, ax + 6, ay - 11, ax + 6, ay + 11, UI_INK);
-  else gfx->fillTriangle(ax + 10, ay, ax - 6, ay - 11, ax - 6, ay + 11, UI_INK);
-  int lx, lw, pitch;
-  uiNavTabLabelBox(dir, name, &lx, &lw, &pitch);
-  gfx->setTextColor(UI_INK);
-  gfx->setTextSize(2);
-  char one[2] = { 0, 0 };
-  for (int k = 0; name[k]; k++) {          // one glyph at a time, on its pitch
-    one[0] = name[k];
-    gfx->setCursor(lx + k * pitch, NAV_TAB_DY + 44);
-    gfx->print(one);
-  }
-}
+// v13f: the white BACK pill is gone from the firmware -- the battle's move,
+// switch and bag screens were its last callers and now draw the I2 strip
+// (drawBtlBack). The minigames' DONE chip below is its own control.
 
-void uiDrawBackPillAt(int dy) {
-  int x = CX - NAV_BACK_DW / 2;
-  gfx->fillRoundRect(x, dy, NAV_BACK_DW, NAV_BACK_DH, NAV_BACK_DH / 2, UI_BG_DAY);
-  gfx->drawRoundRect(x, dy, NAV_BACK_DW, NAV_BACK_DH, NAV_BACK_DH / 2, UI_INK);
-  gfx->drawRoundRect(x + 1, dy + 1, NAV_BACK_DW - 2, NAV_BACK_DH - 2, NAV_BACK_DH / 2 - 1, UI_INK);
-  const char *s = T(S_NAV_BACK);
-  // a down-chevron first: the pill is the swipe down, and says so
-  int tw = (int)strlen(s) * 12;
-  int cx0 = CX - (tw + 22) / 2;
-  int cy0 = dy + NAV_BACK_DH / 2;
-  gfx->fillTriangle(cx0, cy0 - 5, cx0 + 14, cy0 - 5, cx0 + 7, cy0 + 5, UI_INK);
-  gfx->setTextColor(UI_INK);
-  gfx->setTextSize(2);
-  gfx->setCursor(cx0 + 22, cy0 - 7);
-  gfx->print(s);
-}
-void uiDrawBackPill() { uiDrawBackPillAt(NAV_BACK_DY); }
-
-// The minigames' way out (v11): a DONE chip at 12 o'clock. It used to be a
-// tap anywhere above y 72, across the full width, with nothing drawn to say so;
-// now it is a visible chip, and the hit area is the chip's column only
-// (x 167..299, y 0..93) -- UI_TAP_FINGER both ways. Leaving keeps what was
-// earned, exactly as before. Callers test their own target (the ball, the
-// reaction dot) FIRST, so reaching up for a high ball still hits the ball.
-#define DONE_HIT_W 132
-#define DONE_HIT_H UI_TAP_FINGER
-#define DONE_DW 96
-#define DONE_DH 28
-#define DONE_DY 10
-void uiDoneChipRect(int *x, int *y, int *w, int *h) {
-  *x = CX - DONE_HIT_W / 2; *y = 0; *w = DONE_HIT_W; *h = DONE_HIT_H;
-}
+// The minigames' way out. v11 made it a visible DONE chip at 12 o'clock,
+// drawn 96 x 28 -- under half of BACK's 124 x 44, so it looked too small to
+// tap even though its hit area was finger-sized. v13d (D4): it IS the BACK
+// pill now, in BACK's place at 6 o'clock with BACK's hit rect (uiNavBackRect),
+// saying DONE. Leaving keeps what was earned, exactly as before. Callers test
+// their own target (the ball, the reaction dot) FIRST.
+void uiDoneChipRect(int *x, int *y, int *w, int *h) { uiNavBackRect(x, y, w, h); }
 bool uiDoneChipAt(int16_t x, int16_t y) {
   int rx, ry, rw, rh;
   uiDoneChipRect(&rx, &ry, &rw, &rh);
   return x >= rx && x < rx + rw && y >= ry && y < ry + rh;
 }
 void uiDrawDoneChip() {
-  int x = CX - DONE_DW / 2;
-  gfx->fillRoundRect(x, DONE_DY, DONE_DW, DONE_DH, DONE_DH / 2, UI_BG_DAY);
-  gfx->drawRoundRect(x, DONE_DY, DONE_DW, DONE_DH, DONE_DH / 2, UI_INK);
+  // the standard pill (uiDrawBackPillAt's plate and 2 px rim), label only
+  int x = CX - NAV_BACK_DW / 2, dy = NAV_BACK_DY;
+  gfx->fillRoundRect(x, dy, NAV_BACK_DW, NAV_BACK_DH, NAV_BACK_DH / 2, UI_BG_DAY);
+  gfx->drawRoundRect(x, dy, NAV_BACK_DW, NAV_BACK_DH, NAV_BACK_DH / 2, UI_INK);
+  gfx->drawRoundRect(x + 1, dy + 1, NAV_BACK_DW - 2, NAV_BACK_DH - 2, NAV_BACK_DH / 2 - 1, UI_INK);
   const char *s = T(S_DONE);
   gfx->setTextColor(UI_INK);
   gfx->setTextSize(2);
-  gfx->setCursor(CX - (int)strlen(s) * 6, DONE_DY + 7);
+  gfx->setCursor(CX - (int)strlen(s) * 6, dy + NAV_BACK_DH / 2 - 7);
   gfx->print(s);
 }
 
+// The start-of-game picture hint (v13d, D4): for the first GAME_HINT_MS a
+// hand taps the target, so a child who cannot read "HIT FAST!" still knows
+// what to do. No words. A white hand with an ink rim, its fingertip on
+// (tx, ty), pressing every 500 ms with a ring where it presses.
+#define GAME_HINT_MS 2000
+bool uiGameHintOn(uint32_t until, uint32_t dur) {
+  if (!until) return false;
+  return (uint32_t)(millis() - (until - dur)) < GAME_HINT_MS;
+}
+void drawTapHint(int tx, int ty) {
+  bool down = (millis() / 500) % 2 == 1;
+  int y = ty + (down ? 0 : 8);
+  if (down) {
+    gfx->drawCircle(tx, ty, 16, UI_WHITE);
+    gfx->drawCircle(tx, ty, 17, UI_WHITE);
+    gfx->drawCircle(tx, ty, 18, UI_INK);
+  }
+  // ink first, 2 px proud of every white part, so the rim reads on any arena
+  gfx->fillRoundRect(tx - 8, y - 2, 16, 40, 8, UI_INK);         // index finger
+  gfx->fillRoundRect(tx - 10, y + 22, 46, 40, 12, UI_INK);      // palm and fist
+  gfx->fillRoundRect(tx - 22, y + 30, 18, 14, 7, UI_INK);       // thumb
+  gfx->fillRoundRect(tx - 6, y, 12, 36, 6, UI_WHITE);
+  gfx->fillRoundRect(tx - 8, y + 24, 42, 36, 10, UI_WHITE);
+  gfx->fillRoundRect(tx - 20, y + 32, 14, 10, 5, UI_WHITE);
+  for (int k = 0; k < 2; k++)                                     // curled fingers
+    gfx->drawFastVLine(tx + 8 + k * 11, y + 28, 12, UI_INK);
+}
+
+// I2 (v13e): an inside screen's way out is the ring's own strip, saying
+// "v BACK" and, under it in the dimmer track colour, the ring screen you land
+// back on. Parent = the ring stop this screen hangs off (one table: the tile
+// axis), HOME for what opens from the pet (card, bag, clock, menu, training).
+// The ring stop's plain word (ME, not the trainer's name the ME tab carries).
+static const char *uiNavTileWord(int t) { return t == TILE_PLAYER ? T(S_TAB_ME) : uiTileTabName(t); }
+const char *uiNavParentName() {
+  if (kbOpen) return uiNavTileWord(kbTarget == KB_TRAINER ? TILE_PLAYER : TILE_PET);
+  switch (uiCurrentScreen()) {
+    case SCR_AVPICK: return uiNavTileWord(TILE_PLAYER);
+    // box paging A: the strip says which page of the box this is. v13p: every
+    // inside screen with side tabs does the same -- its own word and the page
+    // (uiTabBarName), where its parent's name was: BOX 1/3, DEX 1/18,
+    // GYMS 1/7, TEAM 1/2 (the team and LINK pickers), BAG 1/2. v13p2: the
+    // pickers' word is TEAM, never PARTY -- a bar word is never another ring
+    // screen's name (v13p2_test section A).
+    case SCR_BOX: return uiTabBarName(T(S_BOX_BTN));
+    // v13p2 (gate N1): a creature's card over the grid has no pages, so its
+    // bar says DEX alone (it said the grid's DEX 17/18). v13p3: uiTabPos says
+    // so itself (uiPageTabsShown), so the card needs no case of its own here.
+    case SCR_GALLERY: if (uiTabPos(nullptr, nullptr)) return uiTabBarName(T(S_TAB_DEX));
+      if (galleryDetail) return T(S_TAB_DEX);
+      break;
+    case SCR_GYM: if (uiTabPos(nullptr, nullptr)) return uiTabBarName(uiNavTileWord(TILE_COUNT - 2)); break;
+    case SCR_PICK: case SCR_LAN:
+      if (uiTabPos(nullptr, nullptr)) return uiTabBarName(T(S_PICK_TEAM));
+      return uiNavTileWord(TILE_COUNT - 2);
+    case SCR_BATTLE:   // v13f: the move, switch and bag screens go back to the battle menu
+      if (uiTabPos(nullptr, nullptr)) return uiTabBarName(T(S_BAG));   // v13p: the bag's page
+      return T(S_BATTLE);
+    case SCR_WIN:    // v13k (R5): where OK goes -- the ladder for a gym win, WILD for a wild one
+      if (btlLink) break;
+      for (int i = 0; i < TILE_COUNT; i++)
+        if (TILE[i].scr == (btlResKind == RES_GYM ? SCR_GYM : SCR_EXPLORE)) return uiNavTileWord(i);
+      break;
+    default: break;
+  }
+  int t = uiTileIndex();
+  return uiNavTileWord(t >= 0 ? t : TILE_PET);
+}
+#define NAV_BACK_LINE_Y NAV_NAME_Y      // "v BACK", size 2
+#define NAV_PARENT_Y 436                // the parent's name, size 2
+// The label's pill: where the pulse draws its inverted plate.
+void uiNavBackLabelRect(int *x, int *y, int *w, int *h) {
+  int top = uiNavStripTop();
+  *w = NAV_BACK_DW; *h = 26; *x = CX - NAV_BACK_DW / 2; *y = top + (NAV_BACK_LINE_Y - NAV_STRIP_Y) - 6;
+}
+void uiDrawInsideStrip() {
+  uiNavStripFill();
+  int top = uiNavStripTop(), ly = top + (NAV_BACK_LINE_Y - NAV_STRIP_Y);
+  bool pulse = uiNavPulse();
+  uint16_t fg = pulse ? UI_INK : UI_BG_DAY;
+  if (pulse) {
+    int x, y, w, h; uiNavBackLabelRect(&x, &y, &w, &h);
+    gfx->fillRoundRect(x, y, w, h, h / 2, UI_BG_DAY);
+  }
+  const char *s = T(S_NAV_BACK);
+  int tw = (int)strlen(s) * 12;
+  int cx0 = CX - (tw + 22) / 2, cy0 = ly + 7;
+  gfx->fillTriangle(cx0, cy0 - 5, cx0 + 14, cy0 - 5, cx0 + 7, cy0 + 5, fg);
+  gfx->setTextColor(fg);
+  gfx->setTextSize(2);
+  gfx->setCursor(cx0 + 22, ly);
+  gfx->print(s);
+  const char *pn = uiNavParentName();
+  gfx->setTextColor(UI_TRACK);
+  gfx->setCursor(CX - (int)strlen(pn) * 6, top + (NAV_PARENT_Y - NAV_STRIP_Y));
+  gfx->print(pn);
+}
+void uiDrawBarHintToast() {
+  if (!uiBarHintShowing()) return;
+  uint32_t e = millis() - gBarHintAt;
+  int bx, by, bw, bh; uiBarHintRect(&bx, &by, &bw, &bh);
+  int travel = BAR_HINT_GAP + BAR_HINT_H, dy = 0;
+  if (e < BAR_HINT_IN_MS) { float q = 1.0f - e / (float)BAR_HINT_IN_MS; dy = (int)(travel * q * q + 0.5f); }
+  else if (e > BAR_HINT_MS - BAR_HINT_OUT_MS) { float q = (e - (BAR_HINT_MS - BAR_HINT_OUT_MS)) / (float)BAR_HINT_OUT_MS; dy = (int)(travel * q * q + 0.5f); }
+  // uiDrawNavHint's toast: ink, round ends, white size-2 type. Drawn BEFORE
+  // the strip, so while it rises out of / sinks into the bar the bar covers it.
+  const char *s = T(S_NAV_USE_BAR);
+  gfx->fillRoundRect(bx, by + dy, bw, bh, bh / 2, UI_INK);
+  gfx->setTextColor(UI_WHITE);
+  gfx->setTextSize(2);
+  gfx->setCursor(CX - (int)strlen(s) * 6, by + dy + (bh - 14) / 2);
+  gfx->print(s);
+}
+// The hand, after the strip, only while the toast is at rest: its fingertip
+// on the right end of BACK's label, pressing every 500 ms.
+void uiDrawBarHintHand() {
+  if (!uiBarHintShowing()) return;
+  uint32_t e = millis() - gBarHintAt;
+  if (e < BAR_HINT_IN_MS || e > BAR_HINT_MS - BAR_HINT_OUT_MS) return;
+  int x, y, w, h; uiNavBackLabelRect(&x, &y, &w, &h);
+  drawTapHintDown(x + w - 14, y + h / 2, ((e - BAR_HINT_IN_MS) / 500) % 2 == 1);
+}
+void uiBarHintHandTip(int *x, int *y) {
+  int lx, ly, lw, lh; uiNavBackLabelRect(&lx, &ly, &lw, &lh);
+  *x = lx + lw - 14; *y = ly + lh / 2;
+}
 void uiDrawNav() {
-  if (uiNavTabShown(-1)) uiDrawNavTab(-1);
-  if (uiNavTabShown(1)) uiDrawNavTab(1);
-  if (uiNavBackShown()) uiDrawBackPill();
+  if (uiNavBackShown()) { uiDrawBarHintToast(); uiDrawInsideStrip(); uiDrawBarHintHand(); }
   uiDrawNavHint();
 }
 
@@ -4500,12 +5820,45 @@ uint8_t currentExploreRegion() {
   return exploreRegion;
 }
 
-int8_t exploreRegionHit(int16_t x, int16_t y) {
-  if (y < EXPLORE_REGION_Y || y > EXPLORE_REGION_Y + EXPLORE_REGION_H ||
-      x < EXPLORE_REGION_X || x > EXPLORE_REGION_X + EXPLORE_REGION_W) return 0;
-  if (x <= EXPLORE_REGION_X + EXPLORE_REGION_ARROW_W) return -1;
-  if (x >= EXPLORE_REGION_X + EXPLORE_REGION_W - EXPLORE_REGION_ARROW_W) return 1;
-  return 0;
+// The region tabs: -1 / +1 (the R1 side tabs' hit rects), else 0.
+int8_t exploreRegionHit(int16_t x, int16_t y) { return (int8_t)uiPageTabAt(x, y); }
+// Where the explore region sits among the PLAYABLE ones (the ones the tabs step
+// through, exploreStepRegion's own walk): 0-based position, and how many.
+void exploreRegionPos(uint8_t region, int *pos, int *n) {
+  int k = 0, at = 0;
+  for (uint8_t r = 0; r < REGION_COUNT; r++) {
+    if (!regionAvailable(r)) continue;
+    if (r == region) at = k;
+    k++;
+  }
+  *pos = at; *n = k ? k : 1;
+}
+// A battle cell's rectangle (0 EASY, 1 HARD) -- the battle menu's top row
+// geometry, at WILD_CELL_Y.
+void wildCellRect(int i, int *x, int *y, int *w, int *h) {
+  *w = BTLM_TOP_W; *h = BTLM_H; *y = WILD_CELL_Y;
+  *x = i ? CX + BTLM_GAP / 2 : CX - BTLM_GAP / 2 - BTLM_TOP_W;
+}
+// Which cell a tap is on: 0 EASY, 1 HARD, -1 none. The hit areas tile the band
+// y 198..305 from the left cell's outer edge to the right one's, split at the
+// gap's middle, so each is 186+ x 108 and nothing below the cells answers.
+int wildCellAt(int16_t x, int16_t y) {
+  if (y < WILD_CELL_HIT_Y0 || y > WILD_CELL_HIT_Y1) return -1;
+  if (uiPageTabAt(x, y)) return -1;   // v13k: the tabs' corner answers the tab, never both
+  int x0, yy, w, h; wildCellRect(0, &x0, &yy, &w, &h);
+  if (x < x0 || x > CX + (CX - x0)) return -1;
+  return x < CX ? 0 : 1;
+}
+// A five-point star, yellow with an ink outline (the HARD cell shows three).
+static void wildStar(int cx, int cy, int r) {
+  int px[10], py[10];
+  for (int k = 0; k < 10; k++) {
+    float a = k * 3.14159265f / 5 - 3.14159265f / 2;
+    float rr = (k % 2) ? r * 0.45f : (float)r;
+    px[k] = cx + (int)lroundf(cosf(a) * rr); py[k] = cy + (int)lroundf(sinf(a) * rr);
+  }
+  for (int k = 0; k < 10; k++) gfx->fillTriangle(cx, cy, px[k], py[k], px[(k + 1) % 10], py[(k + 1) % 10], C565(0xFF, 0xD8, 0x40));
+  for (int k = 0; k < 10; k++) gfx->drawLine(px[k], py[k], px[(k + 1) % 10], py[(k + 1) % 10], UI_INK);
 }
 
 void exploreStepRegion(int8_t step) {
@@ -4526,51 +5879,40 @@ void renderExplore() {
   gNight = pet.sleeping || h < 6 || h >= 20;
   drawScene(pet.isEgg() ? 0 : DEX_TBL[pet.speciesId].biome, millis(), gNight);
 
-  gfx->fillRoundRect(78, 28, 310, 54, 14, UI_BG_DAY);
-  gfx->drawRoundRect(78, 28, 310, 54, 14, UI_INK);
-  gfx->setTextColor(UI_INK);
-  gfx->setTextSize(3);
-  // titled with the tab's own word (WILD), so the tab and the place it opens
-  // share one name; the button below still says what it does (EXPLORE)
-  gfx->setCursor(CX - (int)strlen(T(S_TAB_WILD)) * 9, 44);
-  gfx->print(T(S_TAB_WILD));
-
-  const char *region = REGIONS[currentExploreRegion()].name;
-  gfx->fillRoundRect(EXPLORE_REGION_X, EXPLORE_REGION_Y, EXPLORE_REGION_W,
-                     EXPLORE_REGION_H, 16, UI_BG_DAY);
-  gfx->drawRoundRect(EXPLORE_REGION_X, EXPLORE_REGION_Y, EXPLORE_REGION_W,
-                     EXPLORE_REGION_H, 16, UI_INK);
-  gfx->setTextColor(UI_INK);
-  gfx->setTextSize(3);
-  gfx->setCursor(EXPLORE_REGION_X + 14, EXPLORE_REGION_Y + 36);
-  gfx->print("<");
-  gfx->setCursor(EXPLORE_REGION_X + EXPLORE_REGION_W - 32, EXPLORE_REGION_Y + 36);
-  gfx->print(">");
-  bool bigName = strlen(region) <= 9;   // 9 x 18 px fits between the arrows
-  gfx->setTextSize(bigName ? 3 : 2);
-  int regionCharHalf = bigName ? 9 : 6;
-  gfx->setCursor(CX - (int)strlen(region) * regionCharHalf,
-                 EXPLORE_REGION_Y + (bigName ? 36 : 40));
-  gfx->print(region);
-
-  const char *dif = T(exploreHard ? S_HARD : S_EASY);
-  int dw = difPillW(exploreHard, 140);
-  gfx->fillRoundRect(CX - dw / 2, EXPLORE_DIF_Y, dw, EXPLORE_DIF_H, 12,
-                     exploreHard ? UI_TEXT_BAD : UI_TRACK);
-  gfx->setTextColor(exploreHard ? UI_BG_DAY : UI_INK);
-  gfx->setTextSize(2);
-  gfx->setCursor(CX - (int)strlen(dif) * 6, EXPLORE_DIF_Y + 14);
-  gfx->print(dif);
-
+  // the region's three starters, standing on the scene
+  uint8_t rg = currentExploreRegion();
+  for (int k = 0; k < STARTER_SHOWN; k++) {
+    int16_t d = starterOf(rg, (uint8_t)k);
+    const uint8_t *th = (d > 0 && d <= DEX_COUNT) ? thumbs.get(d) : nullptr;
+    // the dex grid's cell: long side up to 72 px, feet on a common line, so
+    // the three read as creatures standing in the scene and not as icons
+    if (th) drawThumbCell(th, CX + (k - 1) * WILD_STARTER_PITCH - WILD_STARTER_W / 2,
+                          WILD_STARTER_CY - WILD_STARTER_H / 2, WILD_STARTER_W, WILD_STARTER_H, 0 /* DEXC_COLOUR */);
+  }
+  // the region between the tabs: the Pokedex chooser's own cell
+  {
+    char sub[16];
+    snprintf(sub, sizeof(sub), "%u/%u", (unsigned)regionDexRegistered(rg), (unsigned)regionDexSize(rg));
+    drawRegionCell(WILD_REGION_Y, REGIONS[rg].name, sub, true);
+  }
+  // R1: the side tabs (v13p: arrows; the strip says WILD n/N)
+  uiDrawRimPageTabs();
+  // the two battle cells: each one starts the fight
   bool live = !pet.isEgg() && pet.ceremony == CER_NONE;
-  gfx->fillRoundRect(EXPLORE_BTN_X, EXPLORE_BTN_Y, EXPLORE_BTN_W, EXPLORE_BTN_H,
-                     16, live ? UI_BAR_OK : UI_TRACK);
-  gfx->drawRoundRect(EXPLORE_BTN_X, EXPLORE_BTN_Y, EXPLORE_BTN_W, EXPLORE_BTN_H,
-                     16, live ? UI_INK : UI_INK_SOFT);
-  gfx->setTextColor(live ? UI_INK : UI_INK_SOFT);   // ink on green: white was 2.1:1
-  gfx->setTextSize(3);
-  gfx->setCursor(CX - (int)strlen(T(S_EXPLORE)) * 9, EXPLORE_BTN_Y + 20);
-  gfx->print(T(S_EXPLORE));
+  for (int i = 0; i < 2; i++) {
+    int x, y, w, hh; wildCellRect(i, &x, &y, &w, &hh);
+    uint16_t fill = live ? BTLM_FILL[i ? 0 : 2] : UI_TRACK, edge = live ? UI_INK : UI_INK_SOFT;
+    gfx->fillRoundRect(x, y, w, hh, 16, fill);
+    gfx->drawRoundRect(x, y, w, hh, 16, edge);
+    gfx->drawRoundRect(x + 1, y + 1, w - 2, hh - 2, 15, edge);
+    const int stack = BTLM_ICON + 8 + 14, top = y + (hh - stack) / 2, icy = top + BTLM_ICON / 2;
+    if (i == 0) wildStar(x + w / 2, icy, 13);
+    else { wildStar(x + w / 2 - 15, icy + 5, 10); wildStar(x + w / 2 + 15, icy + 5, 10); wildStar(x + w / 2, icy - 6, 10); }
+    const char *word = T(i ? S_HARD : S_EASY);
+    int tw = (int)strlen(word) * 12 - 1;
+    gfx->setTextColor(live ? UI_INK : UI_DISABLED_TEXT);
+    btlPrintBold(x + (w - tw) / 2, top + BTLM_ICON + 8, 2, word);
+  }
   uiChrome();
   gfx->flush();
 }
@@ -4690,7 +6032,7 @@ void render() {
     return;
   }
   if (gymOpen) {
-    if (gymPick) renderRegionPick(RPICK_FOR_GYMS);
+    if (gymPick) renderGymChoice();   // v13k: GYM / LINK (NAVSYS 4c)
     else renderGyms();
     return;
   }
@@ -4729,7 +6071,7 @@ void render() {
   }
 
   if (pet.isEgg()) {
-    drawHeader(T(S_EGG_HDR), inkColor(), eggMsg());
+    drawHeader("", inkColor(), eggMsg());   // v13f: no "EGG" up here; the strip names it
     // v12: 8x, like the creature it hatches into -- the egg's rows 6..28 stand
     // on the ground line, 184 px tall (it was 5x, about 115 px)
     int s = EGG_S, x = CX - 16 * s, y = PET_GROUND - 29 * s;
@@ -4747,29 +6089,33 @@ void render() {
       gfx->setCursor(CX - strlen(rar) * 6, 316);
       gfx->print(rar);
     }
-    char reg[24];
-    snprintf(reg, sizeof(reg), T(S_POKEDEX_FMT), pet.registeredCount(), DEX_COUNT);
+    bool dayNight = gNight;
+    gNight = uiHomeTrayDark();     // one dark tray (see uiHomeTrayDark)
     gfx->fillRect(0, 312, 466, 154, gNight ? UI_BG_NIGHT : UI_BG_DAY);
-    gfx->setTextColor(inkColor());
-    gfx->setTextSize(2);
-    gfx->setCursor(CX - strlen(reg) * 6, 318);
-    gfx->print(reg);
+    drawDexCount(CX - uiDexCountW() / 2, 318, inkColor());   // the ball and n/N (M2)
 
     // Which generation this egg comes from. It lives HERE rather than in the
     // settings screen because this is the only moment it does anything: the
     // species is decided when the egg appears, so choosing the region is
     // something you do to the egg in front of you.
     drawEggRegion();
+    gNight = dayNight;
   } else {
     const DexEntry &d = DEX_TBL[pet.speciesId];
     gHeaderMenuGlyph = true;
     // over a painted scene the title is in ink, on its plate: a species
     // accent colour has no contrast guarantee against a plate either
     uint16_t titleInk = (gNight || gPlates) ? inkColor() : d.accent;
-    drawHeader(name, titleInk, celebrating() ? "" : statusMsg());
+    // the status line stands down for a celebration, the creature talking
+    // (v13h) and the EVOLVE pill (v13g), which all take its band
+    drawHeader(name, titleInk, (celebrating() || uiSaying() || uiEvolvePillUp() || lifeDreaming()) ? "" : statusMsg());
     gHeaderMenuGlyph = false;
-    drawCelebration();
+    // the creature talking wins the band for its 2.5 s; a medal waits under it
+    if (uiSaying()) drawSay(); else drawCelebration();
     drawStreakBadge();
+    // v13l: a visitor stands BEHIND the creature -- it is further away, and the
+    // largest creatures (a 6x CHARIZARD) cannot step far enough left to clear it
+    if (!pet.isEgg() && pet.ceremony == CER_NONE && !pet.evolving()) lifeDrawVisitor(millis());
     drawPet();
     if (pet.evolving()) {
       // The rays are drawn over the whole sky, and struck straight through
@@ -4786,16 +6132,22 @@ void render() {
     }
     drawBath();
     drawPoops();
+    lifeDrawHome(millis());   // v13l: visitor, gift, confetti, shimmer, the one bubble
     // panel inferior: base limpia para barras y botones sobre el paisaje
+    bool dayNight = gNight;
+    gNight = uiHomeTrayDark();     // one dark tray (see uiHomeTrayDark)
     gfx->fillRect(0, 312, 466, 154, gNight ? UI_BG_NIGHT : UI_BG_DAY);
     drawBars();
     drawButtons();
-    if (pet.wantEvolveButton()) drawEvolveButton();        // CTA rojo: evolucionar
+    if (pet.wantEvolveButton()) {}                         // (EVOLVE: above the creature, below)
     else if (pet.canRunawayNow()) drawRunawayButton();     // CTA sombrio: escapada (abandono)
     else if (pet.wantFarewellButton()) drawFarewellButton();  // CTA dorado: despedida
+    gNight = dayNight;
+    // v13g: last, over the sky and anything the creature put there (bath, heart)
+    if (uiEvolvePillUp()) drawEvolveButton();               // CTA verde: evolucionar
   }
 
-  if (pet.sleeping) {
+  if (pet.sleeping || pet.drowsy()) {   // v13h: the sleepy beat wears the same "Zz"
     uiPlateText(320, 130, 2, 3, UI_INK_NIGHT);
     gfx->setTextColor(UI_INK_NIGHT);
     gfx->setTextSize(3);
@@ -4803,19 +6155,9 @@ void render() {
     gfx->print("Zz");
   }
 
-  // selector de comida
-  if (feedMenuUntil) {
-    if (millis() > feedMenuUntil) {
-      feedMenuUntil = 0;
-    } else {
-      gfx->fillRoundRect(FEED_MENU_X, FEED_MENU_Y, FEED_MENU_W, FEED_MENU_H, 14, UI_WHITE);
-      gfx->drawRoundRect(FEED_MENU_X, FEED_MENU_Y, FEED_MENU_W, FEED_MENU_H, 14, inkColor());
-      drawMap(SPR_ICON_FOOD, 16, FEED_MENU_X + 9, FEED_MENU_Y + 8, 3, false);
-      drawMap(SPR_ICON_BERRY_B, 16, FEED_MENU_X + 75, FEED_MENU_Y + 8, 3, false);
-      drawMap(SPR_ICON_BERRY_G, 16, FEED_MENU_X + 141, FEED_MENU_Y + 8, 3, false);
-      drawMap(SPR_ICON_CANDY, 16, FEED_MENU_X + 207, FEED_MENU_Y + 8, 3, false);
-    }
-  }
+  // the food choice draws in the care row itself (drawButtons); it only
+  // times out here
+  if (feedMenuUntil && millis() > feedMenuUntil) feedMenuUntil = 0;
 
   // letting the live pet go: opened from the menu's RELEASE row
   if (releaseConfirm && releaseLive) drawReleaseDialog(DEX_TBL[pet.speciesId].name);
@@ -4892,6 +6234,7 @@ void leaveSpeed() {
   spdOpen = false;
 }
 
+#define GAME_DONE_GUARD 120   // px from the ball inside which DONE ignores a tap
 void gameTap(int16_t x, int16_t y) {
   if (gameOverUntil) return;
   // The ball is checked BEFORE the quit strip. The ball bounces inside a circle
@@ -4900,7 +6243,10 @@ void gameTap(int16_t x, int16_t y) {
   // silently forfeiting the score, the speed training and the record.
   float dx = ballX - x, dy = ballY - y;
   bool onBall = (dx * dx + dy * dy < 74 * 74);
-  if (!onBall && uiDoneChipAt(x, y)) {  // DONE, keeping what was earned
+  // DONE sits at 6 o'clock, where a falling ball ends up: a tap that just
+  // misses a low ball must not end the game, so near the ball DONE is deaf
+  bool nearBall = dx * dx + dy * dy < GAME_DONE_GUARD * GAME_DONE_GUARD;
+  if (!onBall && !nearBall && uiDoneChipAt(x, y)) {  // DONE, keeping what was earned
     leaveGame();
     return;
   }
@@ -4965,10 +6311,11 @@ void stepGame() {
 
 // ---------- saco de entrenamiento (entrena la fuerza) ----------
 
+#define SACK_MS 10000UL
 void startSack() {
   if (pet.isEgg() || pet.sleeping || pet.ceremony) return;
   sackOpen = true;
-  sackUntil = millis() + 10000;
+  sackUntil = millis() + SACK_MS;
   sackOverUntil = 0;
   sackHits = 0;
   sackShake = 0;
@@ -5055,10 +6402,11 @@ void renderSack() {
 
   // barra de tiempo
   uint32_t left = sackUntil - now;
-  int bw = 280, fw = (int)((uint32_t)bw * left / 10000);
+  int bw = 280, fw = (int)((uint32_t)bw * left / SACK_MS);
   gfx->fillRoundRect(CX - bw / 2, 350, bw, 16, 5, UI_TRACK);
   if (fw > 2) gfx->fillRoundRect(CX - bw / 2, 350, fw, 16, 5, UI_BAR_OK);
 
+  if (uiGameHintOn(sackUntil, SACK_MS)) drawTapHint(sx + 10, top + 60);
   uiDrawDoneChip();
   gfx->flush();
 }
@@ -5083,6 +6431,8 @@ void drawGameScene() {
   gfx->fillRect(0, hor, 466, 466 - hor, soil);
 }
 
+// the pet's feet: on the soil, clear of the DONE pill's top (NAV_BACK_DY)
+#define GAME_PET_GY 384
 void renderGame() {
   // sin fillScreen(NEGRO): drawGameScene cubre los 466x466 completos. Si el
   // DMA del flush anterior aun lee el buffer, vera contenido valido (no negro
@@ -5156,14 +6506,14 @@ void renderGame() {
   if (pmd.loaded) {
     uint8_t act = (ballX > gamePetX + 4) ? PMD_WALKR : (ballX < gamePetX - 4) ? PMD_WALKL : PMD_IDLE;
     if (!pmd.has(act)) act = PMD_IDLE;
-    drawPmdAct(act, (int)gamePetX, 394, millis(), true, false, 3);
+    drawPmdAct(act, (int)gamePetX, GAME_PET_GY, millis(), true, false, 3);
   } else if (mon.loaded) {
     int s = (mon.h * 2 > 130) ? 1 : 2;
     int w = mon.w * s, h = mon.h * s;
     uint16_t fm = mon.frameMs ? mon.frameMs : 100;
     uint16_t fi = (millis() / fm) % mon.frames;
     const uint8_t *fr = mon.data + (uint32_t)fi * mon.w * mon.h;
-    int px = (int)gamePetX - w / 2, py = 394 - h;
+    int px = (int)gamePetX - w / 2, py = GAME_PET_GY - h;
     for (int r = 0; r < mon.h; r++)
       for (int c = 0; c < mon.w; c++) {
         uint8_t idx = fr[r * mon.w + c];
@@ -5183,45 +6533,78 @@ void renderGame() {
   // la pokeball
   drawMap(SPR_ICON_PLAY, 16, (int)ballX - 24, (int)ballY - 24, 3, false);
 
+  if (uiGameHintOn(gameUntil, GAME_MS)) drawTapHint((int)ballX, (int)ballY);
   uiDrawDoneChip();
   gfx->flush();
 }
 
 // ---------- ficha del bicho (deslizar vertical) ----------
 
-// una fila de la ficha: etiqueta, barra, valor y (si iv != IV_NONE) el valor
-// individual que fija el techo de ese stat
-// (sin argumento por defecto: el generador de prototipos de Arduino los
-// descarta y las llamadas que lo omitan no compilarian)
-#define IV_NONE 0xFF
-void drawCardStat(int y, const char *label, uint16_t val, uint16_t maxBar,
-                  uint16_t color, uint8_t iv) {
+// The dex count (v13q round 2, M2): a Poke Ball and "n/N", the way the GYM
+// button carries its badge beside n/56. "DEX 2/1028" looked exactly like the
+// bar's page label "DEX 1/3"; now n/N after the word DEX only ever means a
+// page. One function draws it on the menu button, the ME card and the egg.
+#define DEXC_BALL_R 9        // the glyph: 19 px, a size-2 line's height
+#define DEXC_GAP 7           // ball to number
+void drawBallGlyph(int cx, int cy, int r) {
+  for (int dy = -r; dy <= r; dy++) {
+    int hw = (int)sqrtf((float)(r * r - dy * dy));
+    gfx->drawFastHLine(cx - hw, cy + dy, 2 * hw + 1, dy < 0 ? C565(0xE8, 0x40, 0x38) : UI_WHITE);
+  }
+  gfx->fillRect(cx - r, cy - 1, 2 * r + 1, 3, UI_INK);
+  gfx->drawCircle(cx, cy, r, UI_INK);
+  gfx->fillCircle(cx, cy, 3, UI_INK);
+  gfx->fillCircle(cx, cy, 1, UI_WHITE);
+}
+static void dexCountText(char *b, size_t n) {
+  snprintf(b, n, T(S_POKEDEX_FMT), (unsigned)pet.caughtCount(), (unsigned)DEX_COUNT);
+}
+int uiDexCountW() {
+  char b[24]; dexCountText(b, sizeof b);
+  return 2 * DEXC_BALL_R + 1 + DEXC_GAP + (int)strlen(b) * 12 - 2;
+}
+// x: the group's left edge; y: the size-2 text's top. Returns the width drawn.
+int drawDexCount(int x, int y, uint16_t ink) {
+  char b[24]; dexCountText(b, sizeof b);
+  drawBallGlyph(x + DEXC_BALL_R, y + 7, DEXC_BALL_R);
+  gfx->setTextColor(ink);
+  gfx->setTextSize(2);
+  gfx->setCursor(x + 2 * DEXC_BALL_R + 1 + DEXC_GAP, y);
+  gfx->print(b);
+  return uiDexCountW();
+}
+
+// One row of the battle card (v13q round 2, after the GBA summary page and
+// Pokemon Sleep): the label on the left and the number on the right of one
+// line, the bar full width under them. The block is centred on the disc and
+// the four rows spread down to y 360 -- with the IV column gone (v13q) the old
+// rows sat 46 px left of centre over an empty lower half. One function places
+// the rows, so the drawing and v13q_test ask the same answer.
+#define CSTAT_W 260          // the block: label .. number, and the bar under them
+#define CSTAT_Y0 112         // the first row's text top (the type line ends at 90)
+#define CSTAT_PITCH 72
+#define CSTAT_BAR_DY 22      // text top to bar top
+#define CSTAT_BAR_H 12
+void uiCardStatRow(int i, int *x, int *y, int *w, int *h) {
+  *w = CSTAT_W; *x = CX - CSTAT_W / 2;
+  *y = CSTAT_Y0 + i * CSTAT_PITCH; *h = CSTAT_BAR_DY + CSTAT_BAR_H;
+}
+void drawCardStat(int row, const char *label, uint16_t val, uint16_t maxBar, uint16_t color) {
+  int x, y, w, h; uiCardStatRow(row, &x, &y, &w, &h);
   gfx->setTextColor(UI_INK);
   gfx->setTextSize(2);
-  gfx->setCursor(70, y);
+  gfx->setCursor(x, y);
   gfx->print(label);
-  // The bar used to start at 112, which leaves 42px for a label drawn at size 2
-  // -- three characters. BOND (EN), LIEN (FR) and LACO (PT) are four, so the
-  // label ran under the bar. 132 fits five, with the bar narrowed to keep the
-  // number clear of it.
-  int bw = 130;
-  int fw = (int)val * bw / maxBar;
-  if (fw > bw) fw = bw;
-  gfx->fillRoundRect(132, y + 2, bw, 11, 3, UI_TRACK);
-  if (fw > 2) gfx->fillRoundRect(132, y + 2, fw, 11, 3, color);
   char num[8];
   snprintf(num, sizeof(num), "%u", val);
-  gfx->setCursor(272, y);
+  gfx->setCursor(x + w - ((int)strlen(num) * 12 - 2), y);   // right-aligned on its ink
   gfx->print(num);
-  if (iv != IV_NONE) {
-    char b[10];
-    snprintf(b, sizeof(b), T(S_IV_FMT), iv);
-    // un IV perfecto se resalta: es el golpe de suerte que el jugador busca
-    // UI_TRACK text was 1.3:1 -- the IVs were effectively invisible
-    gfx->setTextColor(iv >= 31 ? UI_TEXT_WARN : UI_INK_SOFT);
-    gfx->setCursor(344, y);
-    gfx->print(b);
-  }
+  int fw = (int)val * w / maxBar;
+  if (fw > w) fw = w;
+  const int by = y + CSTAT_BAR_DY, r = CSTAT_BAR_H / 2;
+  gfx->fillRoundRect(x, by, w, CSTAT_BAR_H, r, UI_TRACK);
+  if (fw > 2 * r) gfx->fillRoundRect(x, by, fw, CSTAT_BAR_H, r, color);
+  else if (fw > 0) gfx->fillRoundRect(x, by, 2 * r, CSTAT_BAR_H, r, color);
 }
 
 // ---------- ajuste de hora en pantalla (deslizar abajo) ----------
@@ -5536,19 +6919,38 @@ void clockTap(int16_t x, int16_t y) {
 }
 
 // llama + numero de racha arriba a la izquierda
+// v13l: its plate sits in the band between the battery's plate (y 7..28) and
+// the title's (from y 48), its right edge at x 330 -- the menu handle's mirror.
+// It was beside the battery at y 9, over the "%" and out to r 231.
+// v13m: 1 px shorter (y 29..46), so a clear row (47) parts it from the title
+// plate at y 48; it touched it at 19 px.
+// v13p: up 3 rows (y 26..43): 4 clear rows (44..47) above the title plate.
+// Its top 3 rows share y 26..28 with the battery's plate, but the two
+// plates' ROUNDED corners face each other: a 3-digit streak at 100 % keeps
+// >= 5 px between their drawn spans on every shared row (uiPlateRowInset).
+#define STREAK_RIGHT 330
+#define STREAK_Y 26
+#define STREAK_H 18
+#define STREAK_TITLE_Y (HEADER_NAME_Y - 4)   // the home title plate's top, 48 (uiPlateText pads 4)
+void uiStreakBox(unsigned streak, int *x, int *y, int *w, int *h) {
+  char s[8];
+  snprintf(s, sizeof(s), "%u", streak);
+  *w = 18 + (int)strlen(s) * 12 - 2 + 6;   // 3 px pad, flame, gap, digits, 3 px pad
+  *x = STREAK_RIGHT - *w; *y = STREAK_Y; *h = STREAK_H;
+}
 void drawStreakBadge() {
   if (pet.streak < 1) return;
-  // Beside the battery, on the glass. At x 26, y 16 it was outside the circle
-  // (r 233) and the panel never showed it.
-  int x = CX + 30, y = 12;
-  char s[6];
+  int px, py, pw, ph;
+  uiStreakBox(pet.streak, &px, &py, &pw, &ph);
+  char s[8];
   snprintf(s, sizeof(s), "%u", pet.streak);
-  uiPlate(x - 5, y - 3, 22 + (int)strlen(s) * 12 - 2 + 6 + 5, 7 * 2 + 8, inkColor());
-  gfx->fillTriangle(x + 8, y, x + 1, y + 17, x + 15, y + 17, UI_BAR_BAD);
-  gfx->fillTriangle(x + 8, y + 7, x + 4, y + 17, x + 12, y + 17, UI_BAR_WARN);
+  uiPlate(px, py, pw, ph, inkColor());
+  int x = px + 3, y = py + 1;   // the 16-row flame centred in the 18-row plate
+  gfx->fillTriangle(x + 7, y, x, y + 15, x + 14, y + 15, UI_BAR_BAD);
+  gfx->fillTriangle(x + 7, y + 6, x + 3, y + 15, x + 11, y + 15, UI_BAR_WARN);
   gfx->setTextColor(inkColor());
   gfx->setTextSize(2);
-  gfx->setCursor(x + 22, y + 2);
+  gfx->setCursor(x + 18, py + 2);   // the 14-row glyph, 2 rows of pad each side
   gfx->print(s);
 }
 
@@ -5587,6 +6989,134 @@ void drawCelebration() {
   gfx->print(line);
 }
 
+// v13h: one calm line in the celebration band -- the good morning (and, from
+// the greeting, a hello). Same pill as a celebration, but in the scene's own
+// background and ink: it is the creature talking, not an achievement. Taps go
+// through; it only covers the status line.
+char gSayText[48] = "";
+uint32_t gSayUntil = 0;
+#define SAY_MS 2500UL
+bool gSayOn = false;   // a separate flag, not a 0 sentinel (v13b clock trap)
+bool uiSaying() {
+  if (gSayOn && (int32_t)(gSayUntil - millis()) <= 0) gSayOn = false;
+  return gSayOn;
+}
+bool gSayGreet = false;   // v13m: the line up now is a greeting (uiGreetSay)
+void uiSay(const char *line) {
+  gSayGreet = false;
+  pet.goodMorning = false;
+  strncpy(gSayText, line, sizeof(gSayText) - 1);
+  gSayText[sizeof(gSayText) - 1] = 0;
+  gSayUntil = millis() + SAY_MS;
+  gSayOn = true;
+}
+// One line if it fits the band at size 2, else two, broken at a space (a
+// 10-letter name and the longest greeting need two in some languages). Returns
+// the line count, 0 if even two lines cannot hold it. `split` is the index the
+// second line starts at; the first line ends before it (its space dropped).
+#define SAY_LINE_GAP 20
+int uiSayLayout(const char *t, int *split, int *pillW, int *pillH) {
+  int len = (int)strlen(t);
+  int h1 = CELEB_H, h2 = CELEB_H + SAY_LINE_GAP;
+  int max1 = (2 * uiSafeHalfWidthFor(CELEB_Y, CELEB_Y + h1) - 40) / 12;
+  int max2 = (2 * uiSafeHalfWidthFor(CELEB_Y, CELEB_Y + h2) - 40) / 12;
+  *split = len;
+  if (len <= max1) { *pillW = len * 12 + 24; *pillH = h1; return 1; }
+  // the break that keeps the two halves most even, among those that fit
+  int best = -1, bestLong = 999;
+  for (int i = 1; i < len; i++) {
+    if (t[i] != ' ') continue;
+    int a = i, b = len - i - 1;
+    int lg = a > b ? a : b;
+    if (lg <= max2 && lg < bestLong) { best = i; bestLong = lg; }
+  }
+  if (best < 0) return 0;
+  *split = best + 1;
+  *pillW = bestLong * 12 + 24;
+  *pillH = h2;
+  return 2;
+}
+void drawSay() {
+  int split, w, h;
+  int lines = uiSayLayout(gSayText, &split, &w, &h);
+  if (!lines) return;   // cannot happen with the shipped strings: v13h_test
+  uint16_t ink = inkColor();
+  gfx->fillRoundRect(CX - w / 2, CELEB_Y, w, h, CELEB_H / 2, gNight ? UI_BG_NIGHT : UI_BG_DAY);
+  gfx->drawRoundRect(CX - w / 2, CELEB_Y, w, h, CELEB_H / 2, ink);
+  gfx->setTextColor(ink);
+  gfx->setTextSize(2);
+  char l1[48];
+  int n1 = lines == 2 ? split - 1 : split;
+  snprintf(l1, sizeof(l1), "%.*s", n1, gSayText);
+  gfx->setCursor(CX - n1 * 6, CELEB_Y + (CELEB_H - 16) / 2);
+  gfx->print(l1);
+  if (lines == 2) {
+    const char *l2 = gSayText + split;
+    gfx->setCursor(CX - (int)strlen(l2) * 6, CELEB_Y + (CELEB_H - 16) / 2 + SAY_LINE_GAP);
+    gfx->print(l2);
+  }
+}
+
+// The wake greeting (v13h). The creature reacts first -- the celebration's
+// own hop (PMD_POSE), no sparkles -- and after an absence of GREET_AWAY_MS or
+// more it also says one line. Never asleep (the night stays the night), never
+// for an egg, the starter pick, an evolution or a ceremony, and only on the home
+// screen. The good morning is the greeting for a creature that slept.
+GreetMemo gGreet;
+bool gGreetHopOn = false;
+uint32_t gGreetHopUntil = 0;
+#define GREET_HOP_MS 1500UL
+bool uiGreetHopping() {
+  if (gGreetHopOn && (int32_t)(gGreetHopUntil - millis()) <= 0) gGreetHopOn = false;
+  return gGreetHopOn;
+}
+void uiGreetHop() { gGreetHopUntil = millis() + GREET_HOP_MS; gGreetHopOn = true; }
+// v13j: say a greeting line. A two-line pill reaches y 129, so when the named
+// line needs two lines and this creature's head comes up past the pill's
+// bottom (WARTORTLE fills to y 112), it says the plain line instead, which
+// always fits one (v13h_test 9 and v13j_test). Short creatures keep the name.
+// v13m: the check asks uiGreetTopRow() -- the poses this creature really
+// plays while the line is up -- not the tallest of all nine home poses (a
+// HURT or EAT frame it never shows while greeting cost PIKACHU the name), and
+// the pill keeps GREET_AIR_PX clear rows above the head (no 0 px abutment).
+// v13n: three steps, not two. Only 34 of 151 Kanto species are short enough
+// for the two-line pill, so CHARIZARD said "You're my best friend!" with no
+// name. Before the plain line it tries the shorter named line (GF_ONE, "My
+// best friend, DENIS!"), which fits one line; a one-line pill always clears
+// the head (it ends at CELEB_Y + CELEB_H, GREET_AIR_PX above PET_TOP_MIN).
+// The name goes in whole or not at all: a name too long for even the short
+// line still gets the plain line.
+static_assert(CELEB_Y + CELEB_H + GREET_AIR_PX <= PET_TOP_MIN, "a one-line greeting pill must clear every head");
+void uiGreetSay(uint8_t line) {
+  char b[64];
+  greetFormat(b, sizeof(b), line, pet);
+  int split, w, h;
+  int n = uiSayLayout(b, &split, &w, &h);
+  if (n != 1 && (n == 0 || uiGreetTopRow() - (CELEB_Y + h) < GREET_AIR_PX)) {
+    greetFormat(b, sizeof(b), line, pet, GF_ONE);
+    if (uiSayLayout(b, &split, &w, &h) != 1) greetFormat(b, sizeof(b), line, pet, GF_PLAIN);
+  }
+  uiSay(b);
+  gSayGreet = true;
+}
+// v13m: a greeting is on screen. The emote bubbles wait for it (one at a
+// time: the bubble beside the head and a two-line pill can meet).
+bool uiGreeting() { return gSayGreet && uiSaying(); }
+void uiMorning() {
+  uiGreetSay(GR_MORNING);
+  gGreet.last = GR_MORNING;
+  gGreet.band = GR_MORNING;
+  uiGreetHop();
+}
+void uiWakeGreet(uint32_t awayMs) {
+  if (pet.goodMorning) { if (!lifeDreamBegin()) uiMorning(); return; }   // v13l: a dream first, when there is one
+  if (pet.sleeping || pet.isEgg() || pet.awaitingStarter() || pet.evolving() ||
+      pet.ceremony != CER_NONE || uiCurrentScreen() != SCR_MAIN) return;
+  uiGreetHop();
+  if (awayMs < GREET_AWAY_MS) return;   // a quick re-wake: just the hop
+  uiGreetSay(greetPick(pet, awayMs, gGreet, (uint32_t)random(0x7FFFFFFF)));
+}
+
 // Four-point sparkles circling the creature while it celebrates.
 void drawSparkles(int cx, int groundY, uint32_t now) {
   for (int i = 0; i < 4; i++) {
@@ -5606,11 +7136,100 @@ void drawMedalBadge(int x, int y, int i) {
   if (!got) gfx->drawRoundRect(x, y, 100, 24, 6, UI_TRACK);
   gfx->setTextColor(got ? UI_INK : UI_INK_SOFT);
   gfx->setTextSize(2);
-  gfx->setCursor(x + (100 - (int)strlen(medalLabel(i)) * 12) / 2, y + 5);
-  gfx->print(medalLabel(i));
+  const char *nm = medalName(i);
+  int n = (int)strlen(nm), step = fitStep(n, 92);
+  printFit(nm, x + (100 - fitInk(n, step)) / 2, y + 5, step);
 }
 
-// pagina 0: perfil (retrato grande, identidad, racha, vinculo, baya)
+// The info card's icons (D6 = A, v13e): each row says what it is with a
+// picture on an item disc (drawItemIcon's white disc and ink ring), so a child
+// who cannot read yet still tells the streak from the bond. One helper each,
+// shared with the training sheet's fist / wing / shield.
+#define INFO_DISC_R ITEM_DISC_R
+void infoDisc(int cx, int cy) {
+  gfx->fillCircle(cx, cy, INFO_DISC_R, UI_WHITE);
+  gfx->drawCircle(cx, cy, INFO_DISC_R, UI_INK);
+}
+void iconFlame(int cx, int cy) {       // drawStreakBadge's two triangles
+  int x = cx - 8, y = cy - 9;
+  gfx->fillTriangle(x + 8, y, x + 1, y + 17, x + 15, y + 17, UI_BAR_BAD);
+  gfx->fillTriangle(x + 8, y + 7, x + 4, y + 17, x + 12, y + 17, UI_BAR_WARN);
+}
+#define INFO_HEART C565(0xd4, 0x52, 0x7e)   // the bond bar's own pink
+void iconHeart(int cx, int cy) {
+  gfx->fillCircle(cx - 5, cy - 3, 5, INFO_HEART);
+  gfx->fillCircle(cx + 5, cy - 3, 5, INFO_HEART);
+  gfx->fillTriangle(cx - 10, cy - 1, cx + 10, cy - 1, cx, cy + 10, INFO_HEART);
+  gfx->fillRect(cx - 6, cy - 5, 2, 2, UI_WHITE);
+}
+// The favourite berry in its own colour once it is known; grey until then.
+void iconBerry(int cx, int cy) {
+  uint16_t c = !pet.berryKnown ? UI_TRACK
+               : pet.lovesBerry(0) ? C565(0xE0, 0x40, 0x40)
+               : pet.lovesBerry(1) ? C565(0x48, 0x78, 0xD8)
+                                   : C565(0x50, 0xB0, 0x58);
+  gfx->fillCircle(cx, cy + 2, 9, c);
+  gfx->drawCircle(cx, cy + 2, 9, UI_INK);
+  gfx->fillTriangle(cx, cy - 6, cx + 9, cy - 13, cx + 3, cy - 4, C565(0x50, 0xB0, 0x58));
+  gfx->fillRect(cx - 5, cy - 2, 2, 3, UI_WHITE);
+}
+void iconClock(int cx, int cy) {
+  gfx->fillCircle(cx, cy, 11, C565(0xF8, 0xE8, 0xA0));
+  gfx->drawCircle(cx, cy, 11, UI_INK);
+  gfx->drawCircle(cx, cy, 10, UI_INK);
+  gfx->fillRect(cx - 1, cy - 7, 2, 8, UI_INK);   // minute hand, to 12
+  gfx->fillRect(cx, cy - 1, 6, 2, UI_INK);       // hour hand, to 3
+}
+void iconFist(int cx, int cy) {
+  uint16_t c = C565(0xE0, 0x70, 0x40);
+  gfx->fillRoundRect(cx - 9, cy - 8, 19, 17, 4, c);
+  gfx->drawRoundRect(cx - 9, cy - 8, 19, 17, 4, UI_INK);
+  for (int k = 1; k <= 3; k++) gfx->drawFastVLine(cx - 9 + 5 * k, cy - 8, 7, UI_INK);
+  gfx->fillRoundRect(cx - 12, cy - 1, 11, 7, 2, c);
+  gfx->drawRoundRect(cx - 12, cy - 1, 11, 7, 2, UI_INK);
+}
+void iconWing(int cx, int cy) {
+  uint16_t c = C565(0x60, 0xA8, 0xE8);
+  for (int k = 0; k < 4; k++)   // four feathers fanning up and right from the root
+    gfx->fillTriangle(cx - 9, cy + 8, cx - 4 + k * 5, cy - 10 + k * 4, cx + 1 + k * 5, cy - 6 + k * 4, c);
+  gfx->drawLine(cx - 9, cy + 8, cx + 11, cy + 6, UI_INK);
+  gfx->drawLine(cx - 9, cy + 8, cx - 4, cy - 10, UI_INK);
+}
+void iconShield(int cx, int cy) {
+  uint16_t c = C565(0x50, 0xB0, 0x58);
+  gfx->fillRect(cx - 9, cy - 10, 19, 10, c);
+  gfx->fillTriangle(cx - 9, cy, cx + 9, cy, cx, cy + 11, c);
+  gfx->drawLine(cx - 9, cy - 10, cx + 9, cy - 10, UI_INK);
+  gfx->drawLine(cx - 9, cy - 10, cx - 9, cy, UI_INK);
+  gfx->drawLine(cx + 9, cy - 10, cx + 9, cy, UI_INK);
+  gfx->drawLine(cx - 9, cy, cx, cy + 11, UI_INK);
+  gfx->drawLine(cx + 9, cy, cx, cy + 11, UI_INK);
+  gfx->fillRect(cx - 1, cy - 8, 3, 15, UI_WHITE);
+}
+// A short bar with an ink rim: the track, then the fill to `frac`.
+static void infoBar(int x0, int x1, int cy, float frac, uint16_t col) {
+  int w = x1 - x0, h = 12, y = cy - h / 2;
+  gfx->fillRoundRect(x0, y, w, h, h / 2, UI_TRACK);
+  if (frac > 1) frac = 1;
+  int fw = (int)((w - 4) * frac + 0.5f);
+  if (fw > 2) gfx->fillRoundRect(x0 + 2, y + 2, fw, h - 4, (h - 4) / 2, col);
+  gfx->drawRoundRect(x0, y, w, h, h / 2, UI_INK);
+}
+
+// The info card (D6 = A, v13e): profile and progress are ONE page now. The
+// creature, then four icon rows: the streak (a flame and this week's 7 day
+// dots), the bond (a heart and its bar), the favourite berry, and the time to
+// the next level (a clock and its bar). The pencil beside the name renames.
+// What left with the merge: the creature's age, the best streak, the care
+// slip-ups and the evolution status -- the evolve button on home is where
+// "ready" is told, and it was the one line a child acted on.
+#define INFO_ROW_Y(i) (178 + (i) * 44)
+#define INFO_ICON_X 122
+#define INFO_BAR_X0 150
+#define INFO_BAR_X1 290
+#define INFO_VAL_X 302
+#define INFO_GROUND 156
+int infoRowY(int i) { return INFO_ROW_Y(i); }
 void renderCardProfile() {
   const DexEntry &d = DEX_TBL[pet.speciesId];
   const char *nm = pet.nick[0] ? pet.nick : d.name;
@@ -5624,46 +7243,55 @@ void renderCardProfile() {
   gfx->setTextSize(hts);
   gfx->setCursor(CX - hlen * (hts == 3 ? 9 : 6), hts == 3 ? 34 : 40);
   gfx->print(head);
+  drawPencilChip(CX + hlen * (hts == 3 ? 9 : 6) + 18, hts == 3 ? 44 : 48);
+  int top = 66;
   if (pet.nick[0]) {  // especie real bajo el apodo
     gfx->setTextColor(UI_INK_SOFT);
     gfx->setTextSize(2);
     gfx->setCursor(CX - (strlen(d.name) + 2) * 6, 64);
     gfx->printf("(%s)", d.name);
+    top = 84;
   }
+  // the creature, feet at y 156, scaled down (never up past 4) to clear the name
+  if (pmd.loaded) drawPmdActM(pmd, PMD_IDLE, CX, INFO_GROUND, millis(), true, false, 4, top);
 
-  // retrato grande animado. Its feet are 24 px lower than they were, and every
-  // row under it moved with it: ELLOMEGA's crest reached y 50 and cut through
-  // the title at 40..56.
-  if (pmd.loaded) drawPmdAct(PMD_IDLE, CX, CARD_PET_GROUND, millis(), true, false, 4);
-
-  // racha con llama
-  int sx = 138, sy = CARD_PET_GROUND + 12;
-  gfx->fillTriangle(sx + 8, sy, sx + 1, sy + 18, sx + 15, sy + 18, UI_BAR_BAD);
-  gfx->fillTriangle(sx + 8, sy + 7, sx + 4, sy + 18, sx + 12, sy + 18, UI_BAR_WARN);
-  char rl[30];
-  snprintf(rl, sizeof(rl), T(S_STREAK_FMT), pet.streak, pet.bestStreak);
   gfx->setTextColor(UI_INK);
   gfx->setTextSize(2);
-  gfx->setCursor(sx + 24, sy + 2);
-  gfx->print(rl);
-
-  drawCardStat(CARD_PET_GROUND + 44, T(S_VIN), pet.bond, 100, C565(0xd4, 0x52, 0x7e), IV_NONE);
-
-  const char *berry = !pet.berryKnown ? T(S_BERRY_UNK)
+  char num[12];
+  // 1: the streak -- a flame, then this week as 7 day dots (lit up to 7)
+  int y = INFO_ROW_Y(0);
+  infoDisc(INFO_ICON_X, y); iconFlame(INFO_ICON_X, y);
+  for (int k = 0; k < 7; k++) {
+    int dx = INFO_BAR_X0 + 8 + k * 19;
+    bool lit = k < (int)pet.streak;
+    gfx->fillCircle(dx, y, 6, lit ? UI_BAR_WARN : UI_TRACK);
+    gfx->drawCircle(dx, y, 6, UI_INK);
+  }
+  snprintf(num, sizeof num, "%u", (unsigned)pet.streak);
+  gfx->setCursor(INFO_VAL_X, y - 7); gfx->print(num);
+  // 2: the bond -- a heart and its bar
+  y = INFO_ROW_Y(1);
+  infoDisc(INFO_ICON_X, y); iconHeart(INFO_ICON_X, y);
+  infoBar(INFO_BAR_X0, INFO_BAR_X1, y, pet.bond / 100.0f, INFO_HEART);
+  snprintf(num, sizeof num, "%u", (unsigned)pet.bond);
+  gfx->setCursor(INFO_VAL_X, y - 7); gfx->print(num);
+  // 3: the favourite berry, or ??? until it is found
+  y = INFO_ROW_Y(2);
+  infoDisc(INFO_ICON_X, y); iconBerry(INFO_ICON_X, y);
+  const char *berry = !pet.berryKnown ? "???"
                       : pet.lovesBerry(0) ? T(S_BERRY_RED)
                       : pet.lovesBerry(1) ? T(S_BERRY_BLUE)
                                           : T(S_BERRY_GREEN);
-  char info[40];
-  snprintf(info, sizeof(info), T(S_INFO_FMT), berry,
-           (unsigned long)(pet.ageMinutes / 1440));
-  gfx->setTextColor(UI_INK);
-  gfx->setTextSize(2);
-  gfx->setCursor(CX - strlen(info) * 6, CARD_PET_GROUND + 76);
-  gfx->print(info);
-
-  gfx->setTextColor(UI_INK_SOFT);
-  gfx->setCursor(CX - strlen(T(S_RENAME_HINT)) * 6, CARD_PET_GROUND + 106);
-  gfx->print(T(S_RENAME_HINT));
+  gfx->setCursor(INFO_BAR_X0, y - 7); gfx->print(berry);
+  // 4: the next level -- a clock, the bar of this level's hour, minutes left
+  y = INFO_ROW_Y(3);
+  infoDisc(INFO_ICON_X, y); iconClock(INFO_ICON_X, y);
+  bool maxed = pet.level() >= MAX_LEVEL;
+  uint8_t into = pet.ageMinutes % MINUTES_PER_LEVEL;
+  infoBar(INFO_BAR_X0, INFO_BAR_X1, y, maxed ? 1.0f : into / (float)MINUTES_PER_LEVEL, UI_BAR_OK);
+  if (maxed) snprintf(num, sizeof num, "MAX");
+  else snprintf(num, sizeof num, "%um", (unsigned)(MINUTES_PER_LEVEL - into));
+  gfx->setCursor(INFO_VAL_X, y - 7); gfx->print(num);
 }
 
 // pagina 1: combate (4 barras + boton de entrenar)
@@ -5686,11 +7314,12 @@ void renderCardStats() {
 
   // 360 de tope de barra: a nivel 73 (fin de ciclo) el stat mas alto de toda
   // la dex es la vitalidad de CHANSEY (355). El 260 anterior ya se desbordaba.
-  drawCardStat(104, T(S_STAT_ATK), pet.atkStat(), 360, UI_BAR_BAD, pet.ivAtk);
-  drawCardStat(144, T(S_STAT_DEF), pet.defStat(), 360, 0x4C98, pet.ivDef);
-  drawCardStat(184, T(S_STAT_SPE), pet.speStat(), 360, UI_BAR_WARN, pet.ivSpe);
-  drawCardStat(224, T(S_STAT_VIT), pet.vitStat(), 360, UI_BAR_OK, pet.ivHp);
-  drawCardStat(264, T(S_STAT_WGT), pet.weight, 100, 0xB3C8, IV_NONE);
+  drawCardStat(0, T(S_STAT_ATK), pet.atkStat(), 360, UI_BAR_BAD);
+  drawCardStat(1, T(S_STAT_DEF), pet.defStat(), 360, 0x4C98);
+  drawCardStat(2, T(S_STAT_SPE), pet.speStat(), 360, UI_BAR_WARN);
+  drawCardStat(3, T(S_STAT_VIT), pet.vitStat(), 360, UI_BAR_OK);
+  // v13q: no WGT row. Weight is a care number, not a battle one, and its bar
+  // sat empty for most creatures; it still moves underneath (snacks, games).
 
 }
 
@@ -5775,10 +7404,12 @@ int printWrapBalanced(const char *s, int cx, int y, uint8_t sz, int maxW, int li
   return 2;
 }
 
-// A move's type as a cue: a dot in the type's own colour, outlined in ink.
+// A move's type as a cue: a dot in the type's own colour inside a 2 px ink
+// ring. v13p: one dot everywhere -- the move rows, the battle cells and the
+// team picker all draw this one, at TYPE_DOT_R.
 void drawTypeDot(int cx, int cy, uint8_t type, int r) {
-  gfx->fillCircle(cx, cy, r, typeColor(type));
-  gfx->drawCircle(cx, cy, r, UI_INK);
+  gfx->fillCircle(cx, cy, r, UI_INK);
+  gfx->fillCircle(cx, cy, r - TYPE_DOT_RING, typeColor(type));
 }
 
 // A move's power as three steps instead of "PWR 85": weak (< 60), solid
@@ -5816,7 +7447,7 @@ void drawMoveRow(int y, uint8_t mv, bool highlight, int16_t dex) {
   gfx->print(moveName(mv));
   // second line: the type as a dot plus its name, and the power as a bar --
   // all at size 2 or as shapes, where they used to be 7 px text
-  drawTypeDot(89, y + 37, m.type, 6);
+  drawTypeDot(89, y + 37, m.type, TYPE_DOT_R);
   gfx->setTextColor(UI_INK);
   gfx->setCursor(101, y + 30);
   gfx->print(typeName(m.type));
@@ -5910,21 +7541,27 @@ void renderMovePick() {
 // rather than a write per pixel: this is flat pixel art with long horizontal
 // runs, and 240x112 at 2x would otherwise be 26,880 fillRect calls a frame.
 // The round bezel crops the overhang physically, so nothing is clipped here.
-static void drawBack(const BackScene &b, int y0) {
+static void drawBackRow(const BackScene &b, int r, int y) {
   const int SC = 2;
   int x0 = CX - (b.w * SC) / 2;
-  for (int r = 0; r < b.h; r++) {
-    const uint8_t *row = b.idx + (uint32_t)r * b.w;
-    int c = 0;
-    while (c < b.w) {
-      uint8_t v = row[c];
-      int run = 1;
-      while (c + run < b.w && row[c + run] == v) run++;
-      uint16_t col = b.pal[v];
-      gfx->fillRect(x0 + c * SC, y0 + r * SC, run * SC, SC, col);
-      c += run;
-    }
+  const uint8_t *row = b.idx + (uint32_t)r * b.w;
+  int c = 0;
+  while (c < b.w) {
+    uint8_t v = row[c];
+    int run = 1;
+    while (c + run < b.w && row[c + run] == v) run++;
+    gfx->fillRect(x0 + c * SC, y, run * SC, SC, b.pal[v]);
+    c += run;
   }
+}
+// v13: the picture is 224 px tall and starts at y0 (30), which left a black cap
+// with a hard straight edge across the top of the glass (7691 px). The rows
+// above y0 are the picture's own top rows MIRRORED upward -- a reflection
+// meets the picture with no seam, where a repeated row would read as a band.
+#define BTL_BACK_Y0 30
+static void drawBack(const BackScene &b, int y0) {
+  for (int r = 0; r < b.h; r++) drawBackRow(b, r, y0 + r * 2);
+  for (int k = 0; k * 2 < y0 && k < b.h; k++) drawBackRow(b, k, y0 - 2 - k * 2);
 }
 
 // Which scene: the FOE's biome, since a battle happens where it lives, and the
@@ -5935,12 +7572,16 @@ static void drawBattleBack() {
   uint8_t bi = DEX_TBL[dex].biome;
   if (bi >= BACK_BIOMES) bi = 0;
   bool night = sceneHour() < 6 || sceneHour() >= 20;
-  drawBack(BACKS[bi][night ? 1 : 0], 30);
+  drawBack(BACKS[bi][night ? 1 : 0], BTL_BACK_Y0);
 }
 
 // Streams a side's sprite if it is not already the one loaded. Called whenever
 // a creature steps in, never per frame.
 static void btlSyncSprite(uint8_t who, const Combatant &c) {
+  // v13i: every foe that reaches the glass is SEEN -- the wild one, each
+  // trainer's send-out and a link rival's. This is the one place all of them
+  // pass through, so no foe path can be missed.
+  if (who == 1) pet.markSeen(c.dex);
   int16_t key = c.dex * (c.shiny ? -1 : 1);
   if (btlPmdDex[who] == key && btlPmd[who].loaded) return;
   btlPmd[who].unload();
@@ -5953,13 +7594,43 @@ static void btlFreeSprites() {
   for (int i = 0; i < 2; i++) { btlPmd[i].unload(); btlPmdDex[i] = 0; }
 }
 
+// Starts a line's animation (BTL_ANIM). Exposed for the shots and the tests.
+void btlAnimStart(uint8_t tag) {
+  uint32_t now = millis();
+  int lunge = (tag & 3) - 1, hit = ((tag >> 2) & 3) - 1, faint = ((tag >> 4) & 3) - 1;
+  if (lunge >= 0) btlLungeUntil[lunge] = now + BTL_LUNGE_MS;
+  if (hit >= 0) {
+    btlHitFrom[hit] = now + (lunge >= 0 ? BTL_LUNGE_MS / 2 : 0);
+    btlHitUntil[hit] = btlHitFrom[hit] + BTL_HIT_MS;
+  }
+  if (faint >= 0 && btlFaintPend[faint]) {
+    btlFaintPend[faint] = false;
+    btlFaintUntil[faint] = now + BTL_FAINT_MS;
+  }
+}
+// A faint whose line never made the queue (it holds 6) still plays once the
+// queue is read out, rather than leaving a fainted creature standing.
+static void btlFaintFlush() {
+  for (uint8_t w = 0; w < 2; w++) if (btlFaintPend[w]) btlAnimStart(BTL_ANIM(-1, -1, w));
+}
+// Marks a side fainted: it sinks when its "fainted" line reaches the screen.
+static void btlFaintLater(uint8_t who) {
+  btlFaintPend[who] = true;
+  btlFaintUntil[who] = 0;
+}
+
 static void btlSay(const char *fmt, ...) {
   if (btlMsgCount >= 6) return;
   va_list ap;
   va_start(ap, fmt);
   vsnprintf(btlMsg[btlMsgCount], sizeof(btlMsg[0]), fmt, ap);
   va_end(ap);
+  btlMsgHp[btlMsgCount][0] = btlYou.hp;
+  btlMsgHp[btlMsgCount][1] = btlFoe.hp;
+  btlMsgAnim[btlMsgCount] = btlSayAnim;
+  btlSayAnim = 0;
   btlMsgCount++;
+  if (btlMsgCount == 1) { btlMsgAt = millis(); btlAnimStart(btlMsgAnim[0]); }
 }
 
 // Turns a TurnLog into narration. Everything here was already decided by the
@@ -5980,6 +7651,11 @@ static void btlSfxFor(const TurnLog &lg) {
 static void btlNarrate(const Combatant &actor, const Combatant &target, const TurnLog &lg) {
   if (lg.skipped) return;
   btlSfxFor(lg);
+  int aw = &actor == &btlYou ? 0 : 1, tw = &target == &btlYou ? 0 : 1;
+  // the first line of this action carries its animation
+  if (lg.hurtSelf) btlSayAnim = BTL_ANIM(-1, aw, -1);
+  else if (lg.damage && lg.move && aw != tw) btlSayAnim = BTL_ANIM(aw, tw, -1);
+  else if (lg.damage) btlSayAnim = BTL_ANIM(-1, tw, -1);   // poison, burn: a flinch
   if (lg.hurtSelf) { btlSay(T(S_BTL_HURTSELF)); return; }
   if (lg.charged) { btlSay(T(S_BTL_USED), actor.name, moveName(lg.move)); return; }
   if (lg.move) btlSay(T(S_BTL_USED), actor.name, moveName(lg.move));
@@ -5993,7 +7669,8 @@ static void btlNarrate(const Combatant &actor, const Combatant &target, const Tu
                                      S_AIL_SLEEP, S_AIL_FREEZE, S_AIL_CONFUSE };
     if (lg.inflicted < 7) btlSay(T(S_BTL_STATUS), target.name, T(AIL_STR[lg.inflicted]));
   }
-  if (lg.targetFainted) btlSay(T(S_BTL_FAINT), target.name);
+  if (lg.targetFainted) { btlSayAnim = BTL_ANIM(-1, -1, tw); btlSay(T(S_BTL_FAINT), target.name); }
+  btlSayAnim = 0;
 }
 
 // Builds one opponent through Pet, so it gets the same stat formula and the
@@ -6073,10 +7750,12 @@ void startLinkBattle() {
   btlWon = false;
   btlMenu = 0;
   btlWinUntil = 0;
+  btlChangedSet = false;   // v13g: a new fight is a new screen, nothing to guard yet
   btlSwapWho = -1;
   lanWaitSince = 0;      // a rematch reuses this screen; the old wait is over
-  lanQuitConfirm = false;
+  lanQuitConfirm = false; btlLeaveAskedInWait = false;
   btlFaintUntil[0] = btlFaintUntil[1] = 0;
+  btlFaintPend[0] = btlFaintPend[1] = false; btlHitFrom[0] = btlHitFrom[1] = 0;
   btlEnterUntil[0] = btlEnterUntil[1] = 0;
   btlHpShown[0] = btlYou.maxHp;
   btlHpShown[1] = btlFoe.maxHp;
@@ -6109,8 +7788,10 @@ void startTrainerBattle(uint8_t idx, bool hard) {
   btlWon = false;
   btlMenu = 0;
   btlWinUntil = 0;
+  btlChangedSet = false;   // v13g: a new fight is a new screen, nothing to guard yet
   btlSwapWho = -1;
   btlFaintUntil[0] = btlFaintUntil[1] = 0;
+  btlFaintPend[0] = btlFaintPend[1] = false; btlHitFrom[0] = btlHitFrom[1] = 0;
   btlEnterUntil[0] = btlEnterUntil[1] = 0;
   btlHpShown[0] = btlYou.maxHp;
   btlHpShown[1] = btlFoe.maxHp;
@@ -6142,8 +7823,10 @@ void startBattle(int16_t dex, uint8_t lvl) {
   btlWon = false;
   btlMenu = 0;
   btlWinUntil = 0;
+  btlChangedSet = false;   // v13g: a new fight is a new screen, nothing to guard yet
   btlSwapWho = -1;
   btlFaintUntil[0] = btlFaintUntil[1] = 0;
+  btlFaintPend[0] = btlFaintPend[1] = false; btlHitFrom[0] = btlHitFrom[1] = 0;
   btlEnterUntil[0] = btlEnterUntil[1] = 0;
   btlHpShown[0] = btlYou.maxHp;
   btlHpShown[1] = btlFoe.maxHp;
@@ -6172,7 +7855,7 @@ static void btlApplyResult() {
     btlSquadAt = r.guestIdx;
     btlYou = btlSquad[btlSquadAt];
     btlSyncSprite(0, btlYou);
-    btlLungeUntil[0] = btlHitUntil[0] = btlFaintUntil[0] = 0;
+    btlLungeUntil[0] = btlHitUntil[0] = btlFaintUntil[0] = btlHitFrom[0] = 0; btlFaintPend[0] = false;
     btlEnterUntil[0] = now + BTL_ENTER_MS;
   }
   if (r.hostIdx != btlFoeAt && r.hostIdx < lan.theirsN) {
@@ -6180,7 +7863,7 @@ static void btlApplyResult() {
     linkMonTo(btlFoe, lan.theirs[btlFoeAt]);
     btlHpShown[1] = btlFoe.maxHp;
     btlSyncSprite(1, btlFoe);
-    btlLungeUntil[1] = btlHitUntil[1] = btlFaintUntil[1] = 0;
+    btlLungeUntil[1] = btlHitUntil[1] = btlFaintUntil[1] = btlHitFrom[1] = 0; btlFaintPend[1] = false;
     btlEnterUntil[1] = now + BTL_ENTER_MS;
   }
   btlYou.hp = r.guestHp > btlYou.maxHp ? btlYou.maxHp : r.guestHp;
@@ -6189,18 +7872,22 @@ static void btlApplyResult() {
   btlFoe.ailment = r.hostAil;
 
   btlMsgCount = 0;
-  if (r.hostMove) btlSay(T(S_BTL_USED), btlFoe.name, moveName(r.hostMove));
-  if (r.guestMove) btlSay(T(S_BTL_USED), btlYou.name, moveName(r.guestMove));
-  if (r.guestDmg) { btlHitUntil[0] = now + BTL_HIT_MS; uiSfx(SFX_HIT); }
-  if (r.hostDmg) { btlHitUntil[1] = now + BTL_HIT_MS; uiSfx(SFX_HIT); }
+  if (r.hostMove) { if (r.guestDmg) btlSayAnim = BTL_ANIM(1, 0, -1);
+                    btlSay(T(S_BTL_USED), btlFoe.name, moveName(r.hostMove)); }
+  if (r.guestMove) { if (r.hostDmg) btlSayAnim = BTL_ANIM(0, 1, -1);
+                     btlSay(T(S_BTL_USED), btlYou.name, moveName(r.guestMove)); }
+  if (r.guestDmg || r.hostDmg) uiSfx(SFX_HIT);
   if (btlYou.fainted()) {
-    btlFaintUntil[0] = now + BTL_FAINT_MS;
+    btlFaintLater(0);
+    btlSayAnim = BTL_ANIM(-1, -1, 0);
     btlSay(T(S_BTL_FAINT), btlYou.name);
   }
   if (btlFoe.fainted()) {
-    btlFaintUntil[1] = now + BTL_FAINT_MS;
+    btlFaintLater(1);
+    btlSayAnim = BTL_ANIM(-1, -1, 1);
     btlSay(T(S_BTL_FAINT), btlFoe.name);
   }
+  btlSayAnim = 0;
 }
 
 // Radio packets land on another task, so the guest picks them up here, once a
@@ -6265,7 +7952,7 @@ static void btlShipResult(uint8_t yourMove, uint8_t theirMove,
 // so a settlement can never list the same item twice -- which would read as a
 // bug rather than as luck, the same reasoning that stops rewardTraining()
 // picking a stat with no headroom.
-static void wildGrantDrops() {
+static void wildGrantDrops(bool say = true) {
   wildDropN = 0;
   uint8_t n = wildDropCount(btlHard, (uint8_t)random(100));
   for (uint8_t i = 0; i < n && i < 4; i++) {
@@ -6275,7 +7962,7 @@ static void wildGrantDrops() {
     if (!k) break;
     bag.add(k);
     wildDrops[wildDropN++] = k;
-    btlSay(T(S_FOUND_ITEM), itemEntry(k).name);
+    if (say) btlSay(T(S_FOUND_ITEM), itemEntry(k).name);   // v13k: the result's chips say it instead
   }
 }
 
@@ -6285,9 +7972,9 @@ static void wildGrantDrops() {
 // twin, and "which slot does a creature take" is exactly that shape.
 static void wildStoreCaught() {
   PartyMon m = wildToPartyMon();
-  // NOT registered in the Pokedex here. Registration means "you raised this",
-  // and switchTo() does it when the creature actually becomes the one you are
-  // raising -- so catching one and leaving it in the box does not fill the dex.
+  // CAUGHT, not RAISED (v13i): it counts in the Pokedex and shows in colour,
+  // but the raised star waits for switchTo() to make it the live pet.
+  pet.markCaught(m.dex);
   if (party.add(m) || party.boxAdd(m)) return;
   // Both full: hand it to the chooser the endings already own. endedKind is
   // only ever tested against CER_NONE by that flow, so this is the intended
@@ -6321,8 +8008,11 @@ static void btlThrowBall(ItemKey k) {
     pet.saveNow();
     audioMusic(MUS_VICTORY);
     uiSfx(SFX_VICTORY);
-    btlSay(T(S_CAUGHT), btlFoe.name);
-    wildGrantDrops();
+    // v13k (R5): the catch is the result screen (title CAUGHT!, the creature,
+    // the ball it went into), after the throw's own line; the drops are chips
+    btlResKind = RES_CATCH;
+    btlBallUsed = (uint8_t)k;
+    wildGrantDrops(false);
     return;
   }
   uiDeny();
@@ -6373,7 +8063,7 @@ static void btlResolve(uint8_t yourMove) {
         btlFoe = btlFoeSquad[to];
         btlHpShown[1] = btlFoe.hp;
         btlSyncSprite(1, btlFoe);
-        btlLungeUntil[1] = btlHitUntil[1] = btlFaintUntil[1] = 0;
+        btlLungeUntil[1] = btlHitUntil[1] = btlFaintUntil[1] = btlHitFrom[1] = 0; btlFaintPend[1] = false;
         btlEnterUntil[1] = now + BTL_ENTER_MS;
         btlSay(T(S_BTL_SENDS), lan.peerName, btlFoe.name);
         foeSwitched = true;
@@ -6407,16 +8097,11 @@ static void btlResolve(uint8_t yourMove) {
   uint16_t hp0You = btlYou.hp, hp0Foe = btlFoe.hp;
   battleAct(*a, *b, ma, lg);
   btlNarrate(*a, *b, lg);
-  if (lg.damage && !lg.hurtSelf) btlLungeUntil[a == &btlYou ? 0 : 1] = now + BTL_LUNGE_MS;
   if (!b->fainted()) {
     battleAct(*b, *a, mb, lg);
     btlNarrate(*b, *a, lg);
-    if (lg.damage && !lg.hurtSelf)
-      btlLungeUntil[b == &btlYou ? 0 : 1] = now + BTL_LUNGE_MS + BTL_LUNGE_MS;
   }
-  // whoever actually lost health flinches, whichever side dealt it
-  if (btlYou.hp < hp0You) btlHitUntil[0] = now + BTL_HIT_MS;
-  if (btlFoe.hp < hp0Foe) btlHitUntil[1] = now + BTL_HIT_MS;
+  // the lunges, flinches and faints play line by line (btlMsgAnim), not here
   if (btlLink && btlLinkHost) btlShipResult(yourMove, foeMove, hp0You, hp0Foe);
   if (!btlYou.fainted() && !btlFoe.fainted()) {
     battleEndTurn(btlYou, lg);
@@ -6428,21 +8113,22 @@ static void btlResolve(uint8_t yourMove) {
   // change instant and read as a jump cut. Flag it, let the sprite drop out of
   // frame, and swap when the player dismisses the message.
   if (btlFoe.fainted() && btlLink && btlFoeAt + 1 < btlFoeSquadN) {
-    btlFaintUntil[1] = millis() + BTL_FAINT_MS;
+    btlFaintLater(1);
     btlSwapWho = 1;
     return;
   }
   if (btlFoe.fainted() && btlTrainer >= 0 && btlFoeAt + 1 < BTL_TRAINERS[btlTrainer].count) {
-    btlFaintUntil[1] = millis() + BTL_FAINT_MS;
+    btlFaintLater(1);
     btlSwapWho = 1;
     return;
   }
   if (btlYou.fainted() && btlSquadAt + 1 < btlSquadN) {
-    btlFaintUntil[0] = millis() + BTL_FAINT_MS;
+    btlFaintLater(0);
     btlSwapWho = 0;
     return;
   }
   if (btlFoe.fainted() || btlYou.fainted()) {
+    for (uint8_t w = 0; w < 2; w++) if ((w ? btlFoe : btlYou).fainted()) btlFaintLater(w);
     btlOver = true;
     btlWon = btlFoe.fainted();
     btlNewBadge = false;
@@ -6472,6 +8158,10 @@ static void btlResolve(uint8_t yourMove) {
     // wild-catch save above: cheap and safe to do now, while nothing is at
     // risk, rather than leaving it to whatever the player does next.
     pet.saveNow();
+    // v13q: only a FIRST-TIME badge makes a badge day (it shows the badge at
+    // home and keeps visitors away). A rematch win is a plain victory, like a
+    // wild one, so a child who replays Brock every day still gets visitors.
+    lifeOnBattleEnd(btlWon, btlNewBadge ? btlTrainer : (int8_t)-1, btlRegion, btlLink);   // v13l: the reaction, and a victory day
     audioMusic(btlWon ? MUS_VICTORY : MUS_NONE);
     if (btlWon) uiSfx(SFX_VICTORY);
     // Tell the peer before anything else: if we stop here without sending, the
@@ -6484,209 +8174,466 @@ static void btlResolve(uint8_t yourMove) {
     if (btlLink) { btlSay("%s", btlWon ? T(S_BTL_WIN) : T(S_BTL_LOSE)); return; }
     // A wild win reports its drops as narration rather than on the win screen:
     // that screen is the badge ceremony, and it has no badge to show.
-    if (btlWon && btlWild) { btlSay("%s", T(S_BTL_WIN)); wildGrantDrops(); return; }
-    if (btlWon && btlTrainer >= 0) { btlWinUntil = millis() + 60000; return; }
+    // v13k (R5): ...and since v13k a wild win IS on it -- the result template,
+    // with the drops as chips. It comes up when the fight's last line is read.
+    if (btlWon && btlWild) { btlResKind = RES_WILD; wildGrantDrops(false); return; }
+    if (btlWon && btlTrainer >= 0) { btlResKind = RES_GYM; btlWinUntil = millis() + 60000; return; }
     btlSay("%s", T(S_BTL_LOSE));
   }
 }
 
-static void btlHpBar(int x, int y, int w, const Combatant &c, uint16_t shown) {
-  int fw = c.maxHp ? (w - 4) * shown / c.maxHp : 0;
-  uint16_t col = (shown * 2 > c.maxHp) ? UI_BAR_OK
-                 : (shown * 4 > c.maxHp) ? UI_BAR_WARN : UI_BAR_BAD;
-  gfx->fillRoundRect(x, y, w, 14, 4, UI_TRACK);
-  if (fw > 0) gfx->fillRoundRect(x + 2, y + 2, fw, 10, 3, col);
-  gfx->drawRoundRect(x, y, w, 14, 4, UI_INK);
+// Bold: each letter struck twice, a pixel apart, one glyph at a time -- the
+// shape layout_test reads back as ONE word (a second strike 1 px right of the
+// same letter), where printing the whole word twice reads as two overlapping
+// strings. Uses the current text colour.
+static void btlPrintBold(int x, int y, int sz, const char *s) {
+  gfx->setTextSize(sz);
+  int adv = 6 * sz;
+  char g[2] = { 0, 0 };
+  for (; *s; s++, x += adv) {
+    if (*s == ' ') continue;
+    g[0] = *s;
+    gfx->setCursor(x, y); gfx->print(g);
+    gfx->setCursor(x + 1, y); gfx->print(g);
+  }
 }
 
-// The HP plates, at size 2 (they were 7 px). Name on the first line; the bar
-// and the level on the second -- or the status instead of the level while one
-// is active, since that is what you most need to see; your own HP figures on a
-// third line. The foe's plate ends at BTL_FOE_PLATE_BOT, which is where your
-// own sprite is allowed to start.
-#define BTL_PLATE_W 190
-#define BTL_FOE_PLATE_BOT (BTL_FOE_TY - 8 + 50)
+// v13: the bar walks green -> yellow -> red at half and a quarter, as the
+// games' do.
+// v13c: 12 px with an 8 px fill (it was 8 with 4, and both visual gates
+// flagged it), and the EMPTY part is dark, as FireRed's is: on the light
+// UI_TRACK the yellow fill measured 1.08:1, the red 2.41:1 and the green
+// 1.62:1, so the amount left was hard to read at exactly the moments it
+// matters. On the ink groove all three keep their hue and read >= 4:1
+// (green 6.0, yellow 9.0, red 4.05; btlmenu_test measures the drawn bar).
+// Darkening the yellow instead would take it to a brown (#A06A08 for 3:1)
+// and still leave the green failing.
+#define BTL_HP_H 12
+#define BTL_HP_INSET 2                 // fill = BTL_HP_H - 2 * inset = 8 px
+#define BTL_HP_GROOVE UI_INK           // the empty part
+#define BTL_HP_MID C565(0xF2, 0xC4, 0x2C)
+uint16_t btlHpColor(uint16_t shown, uint16_t maxHp) {
+  return (shown * 2 > maxHp) ? UI_BAR_OK : (shown * 4 > maxHp) ? BTL_HP_MID : UI_BAR_BAD;
+}
+static void btlHpBar(int x, int y, int w, const Combatant &c, uint16_t shown) {
+  int fw = c.maxHp ? (w - 2 * BTL_HP_INSET) * shown / c.maxHp : 0;
+  gfx->fillRoundRect(x, y, w, BTL_HP_H, 4, BTL_HP_GROOVE);
+  if (fw > 0) gfx->fillRoundRect(x + BTL_HP_INSET, y + BTL_HP_INSET, fw, BTL_HP_H - 2 * BTL_HP_INSET, 3,
+                                 btlHpColor(shown, c.maxHp));
+}
+
+// v13: the HP plates, on the house type scale (size 3 is for one hero a
+// screen; a battle has none): the name size 2 BOLD, then the bar with the
+// level -- or the status while one is active -- size 2 regular, and your own
+// HP figures size 2, right-aligned. 6 px inner padding all round.
+#define BTL_FOE_PW 168     // narrower: the foe stands to its right, clear of it even mid-attack
+#define BTL_YOU_PW 196
+#define BTL_PLATE_PAD 6
+#define BTL_FOE_PX 86
+#define BTL_FOE_PY 62
+#define BTL_FOE_PH 46
+#define BTL_YOU_PX 230
+#define BTL_YOU_PY 178   // last row y 243: out of the FIGHT/BAG hit areas (y >= 244), 10 px over the band (254)
+#define BTL_YOU_PH 66
+#define BTL_FOE_PLATE_BOT (BTL_FOE_PY + BTL_FOE_PH)   // 108
+// Air between a creature and a plate: >= 16 px (the design review measured 4).
+#define BTL_SPRITE_GAP 16
+// The ground each creature stands on (its feet), and the platform there.
+#define BTL_FOE_GX 364
+#define BTL_FOE_GY 130   // up with your plate: the foe's lunge (down-left) keeps 16 px over it
+#define BTL_YOU_GX 128
+#define BTL_YOU_GY 240
+#define BTL_FOE_PLAT_RX 60
+#define BTL_FOE_PLAT_RY 9
+#define BTL_YOU_PLAT_RX 88
+#define BTL_YOU_PLAT_RY 11
+// The creatures' drawn size (v13): the idle pose scaled to the largest integer
+// that fits these boxes, 2..5x. They were 4x of the whole canvas, 60-95 px.
+#define BTL_FOE_MAXH 92
+#define BTL_FOE_MAXW 96
+#define BTL_YOU_MAXH (BTL_YOU_GY - BTL_FOE_PLATE_BOT - BTL_SPRITE_GAP)   // 116
+#define BTL_YOU_MAXW 168
 // Every battle sprite, in every animation frame (lunge, flinch, faint, the
 // next one rising in, both sides), stays within r 229 of the centre: the foe's
 // hurt flinch lifted VICTREEBEL from y 30 to y 3, 9% of it off the glass.
 #define BTL_SPRITE_R 229
+// v13: the foe keeps a margin inside that -- at 229 a tall foe (DODUO on the
+// board photo) sat against the top-right bezel. The glass fit nudges it in.
+#define BTL_FOE_SPRITE_R 216
 uint8_t gBtlHideSprite = 0;   // bit per side; set only by tests to diff the sprite out
-static void btlSide(int tx, int ty, int sx, int sy, const Combatant &c, uint8_t who) {
-  int ph = (who == 0) ? 70 : 50;
-  gfx->fillRoundRect(tx - 8, ty - 8, BTL_PLATE_W, ph, 8, UI_BG_DAY);
-  gfx->drawRoundRect(tx - 8, ty - 8, BTL_PLATE_W, ph, 8, UI_INK);
+// The battle bag is on the panel: the bag menu, with no narration or link
+// wait over it (renderBattle's own order). Its sheet, its tabs and your plate's
+// place on the sheet all ask this.
+bool btlBagSheetUp() {
+  return battleOpen && !btlWinUntil && btlMenu == 3 && !btlMsgCount && !lanIsWaiting();
+}
+void btlPlateRect(uint8_t who, int *x, int *y, int *w, int *h) {
+  *x = who ? BTL_FOE_PX : BTL_YOU_PX; *y = who ? BTL_FOE_PY : BTL_YOU_PY;
+  *w = who ? BTL_FOE_PW : BTL_YOU_PW; *h = who ? BTL_FOE_PH : BTL_YOU_PH;
+  // v13k: on the bag's sheet your plate is centred at its top, between the
+  // side tabs (it ran to x 425, under the right one)
+  if (!who && btlBagSheetUp()) { *x = CX - BTL_YOU_PW / 2; *y = BTLBAG_PLATE_Y; }
+}
+// The idle pose's drawn box, in sprite pixels.
+static void pmdIdleBox(const PmdMon &m, int *cw, int *ch) {
+  const PmdAct &a = m.acts[PMD_IDLE];
+  int l = a.w, r = -1;
+  for (int y = 0; y < a.h; y++)
+    for (int x = 0; x < a.w; x++)
+      if (a.data[y * a.w + x] != 0xFF) { if (x < l) l = x; if (x > r) r = x; }
+  int base = a.base ? a.base : a.h;
+  *cw = r >= l ? r - l + 1 : a.w;
+  *ch = base - pmdIdleTopRow(m);
+  if (*ch < 1) *ch = a.h;
+}
+uint8_t btlScaleFor(const PmdMon &m, uint8_t actId, uint8_t who) {
+  if (!m.acts[PMD_IDLE].frames) return 2;
+  int cw, ch;
+  pmdIdleBox(m, &cw, &ch);
+  int s = (who ? BTL_FOE_MAXH : BTL_YOU_MAXH) / ch, s2 = (who ? BTL_FOE_MAXW : BTL_YOU_MAXW) / cw;
+  if (s2 < s) s = s2;
+  if (s > 5) s = 5;
+  if (s < 2) s = 2;
+  // an attack frame with a big canvas gives up steps, as pmdScaleFor does
+  const PmdAct &a = m.acts[actId];
+  while (s > 2 && a.h * s > 300) s--;
+  return (uint8_t)s;
+}
+static void btlPlate(const Combatant &c, uint8_t who) {
+  int px, py, pw, ph;
+  btlPlateRect(who, &px, &py, &pw, &ph);
+  gfx->fillRoundRect(px, py, pw, ph, 10, UI_BG_DAY);
+  gfx->drawRoundRect(px, py, pw, ph, 10, UI_INK);
+  const int inner = pw - 2 * BTL_PLATE_PAD, tx = px + BTL_PLATE_PAD;
   gfx->setTextColor(UI_INK);
-  gfx->setTextSize(2);
-  gfx->setCursor(tx, ty);
-  gfx->print(c.name);
+  btlPrintBold(tx, py + BTL_PLATE_PAD, 2, c.name);   // 11 letters max: 132 px
   static const StrId AIL_STR[] = { S_AIL_PARA, S_AIL_PARA, S_AIL_BURN, S_AIL_POISON,
                                    S_AIL_SLEEP, S_AIL_FREEZE, S_AIL_CONFUSE };
   char right[16];
   bool ail = c.ailment != AIL_NONE;
   if (ail) snprintf(right, sizeof(right), "%s", T(AIL_STR[c.ailment]));
   else snprintf(right, sizeof(right), "Lv.%u", c.level);
-  int rw = (int)strlen(right) * 12;
-  int inner = BTL_PLATE_W - 16;
-  int bw = inner - rw - 6;
-  if (bw < 40) bw = 40;
-  btlHpBar(tx, ty + 21, bw, c, btlHpShown[who]);
+  // A status too long to leave the bar 40 px (ADDORMENTATO, 12 letters, on
+  // the foe's 168 px line) keeps the 14 px height at half the width.
+  int rsx = (int)strlen(right) * 12 - 2 <= inner - 48 ? 2 : 1;
+  int rw = (int)strlen(right) * 6 * rsx - rsx;
+  int bw = inner - rw - 8;
+  const int row2 = py + BTL_PLATE_PAD + 20;          // text rows 20 px apart
+  btlHpBar(tx, row2 + 1, bw, c, btlHpShown[who]);   // 12 px, centred on the size-2 text (ink row2..row2+13)
   gfx->setTextColor(ail ? UI_TEXT_BAD : UI_INK);
-  gfx->setCursor(tx + inner - rw, ty + 20);
+  gfx->setTextSize(rsx, 2);
+  gfx->setCursor(tx + inner - rw, row2);
   gfx->print(right);
   if (who == 0) {                 // your own numbers, as the games do
     char hp[16];
     snprintf(hp, sizeof(hp), "%u/%u", btlHpShown[who], c.maxHp);
     gfx->setTextColor(UI_INK);
-    gfx->setCursor(tx + inner - (int)strlen(hp) * 12, ty + 40);
+    gfx->setTextSize(2);
+    gfx->setCursor(tx + inner - ((int)strlen(hp) * 12 - 2), row2 + 20);
     gfx->print(hp);
   }
-  // a platform under each creature, so they stand in the scene rather than
-  // floating over it
+}
+// The lunge's offset now: 24 px toward the other side and back, eased (a
+// half sine), so it leaves and lands softly.
+void btlLungeOffset(uint8_t who, uint32_t now, int *ox, int *oy) {
+  *ox = *oy = 0;
+  if (now >= btlLungeUntil[who]) return;
+  uint32_t left = btlLungeUntil[who] - now;
+  if (left > BTL_LUNGE_MS) left = BTL_LUNGE_MS;
+  float a = sinf(3.14159265f * (float)(BTL_LUNGE_MS - left) / BTL_LUNGE_MS) * BTL_LUNGE_PX;
+  // you stand bottom-left and lunge up-right; the foe the other way
+  int dx = (int)lroundf(a * 0.89f), dy = (int)lroundf(a * 0.45f);
+  *ox = who == 0 ? dx : -dx;
+  *oy = who == 0 ? -dy : dy;
+}
+bool btlHitNow(uint8_t who, uint32_t now) {
+  return now < btlHitUntil[who] && now >= btlHitFrom[who];
+}
+extern uint16_t gPmdSilCol;
+// Will a creature actually be drawn on this side? ONE answer for the
+// platform, the contact shadow and the sprite: they used to ask different
+// questions, and a species with no art (SQUAWKABILLY, 931: an empty thumbnail,
+// no PMD file) stood an empty platform and shadow in the scene.
+bool btlSpriteDraws(uint8_t who) {
+  if (btlPmd[who].has(PMD_IDLE)) return true;
+  const uint8_t *th = thumbs.get((who ? btlFoe : btlYou).dex);
+  if (!th) return false;
+  const int n = th[0] * th[1];
+  const uint8_t *d = th + 3 + th[2] * 2;
+  for (int i = 0; i < n; i++) if (d[i] != 0xFF) return true;
+  return false;
+}
+// part 0: the floor (platform and contact shadow), which stays put while the
+// creature lunges or sinks; part 1: the creature.
+static void btlSide(const Combatant &c, uint8_t who, uint8_t part) {
+  const int gx = who ? BTL_FOE_GX : BTL_YOU_GX, gy = who ? BTL_FOE_GY : BTL_YOU_GY;
   uint32_t now = millis();
   int ox = 0, oy = 0;
   bool flash = false;
   if (now < btlFaintUntil[who]) {          // sinks out of frame as it faints
     uint32_t left = btlFaintUntil[who] - now;
     oy += (int)((BTL_FAINT_MS - left) * 70 / BTL_FAINT_MS);
-  } else if (c.fainted() && btlSwapWho == (int8_t)who) {
-    return;                                // gone, waiting to be replaced
+  } else if (c.fainted() && !btlFaintPend[who] && btlFaintUntil[who]) {
+    return;                                // gone (and replaced, or the fight is over)
   }
   if (now < btlEnterUntil[who]) {          // and the next one rises into place
     uint32_t left = btlEnterUntil[who] - now;
     oy += (int)(left * 70 / BTL_ENTER_MS);
   }
-  if (now < btlLungeUntil[who]) {          // lean in, then back out
-    uint32_t left = btlLungeUntil[who] - now;
-    int amt = (int)(left > BTL_LUNGE_MS / 2 ? BTL_LUNGE_MS - left : left) * 22 / (BTL_LUNGE_MS / 2);
-    ox = who == 0 ? amt : -amt;            // you lunge right, the foe lunges left
-    oy = who == 0 ? -amt / 2 : amt / 2;
+  int lx, ly;
+  btlLungeOffset(who, now, &lx, &ly);
+  ox += lx; oy += ly;
+  int shake = 0;
+  if (btlHitNow(who, now)) {
+    uint32_t e = now - btlHitFrom[who];
+    shake = ((e / 40) % 2) ? 4 : -4;       // shake +-4 px, applied after the glass fit
+    flash = e < 60 || (e >= 120 && e < 180);   // white twice
   }
-  if (now < btlHitUntil[who]) {
-    uint32_t left = btlHitUntil[who] - now;
-    ox += ((left / 50) % 2) ? 5 : -5;      // jitter
+  if (!btlSpriteDraws(who)) return;          // nothing to stand: no floor either
+  if (part == 0) {
+    if (!(gBtlHideSprite & (1 << who))) {
+      if (who) uiGroundPlatform(gx, gy, BTL_FOE_PLAT_RX, BTL_FOE_PLAT_RY, 253);
+      else uiGroundPlatform(gx, gy, BTL_YOU_PLAT_RX, BTL_YOU_PLAT_RY, 253);
+      uiGroundShadow(gx, gy, who ? 50 : 64, 0, 465);
+    }
+    return;
   }
-
+  if (gBtlHideSprite & (1 << who)) return;   // tests: the frame without this sprite
   // Real PMD playback when the sprite streamed: attack while lunging, hurt
   // while flinching, idle otherwise. `has()` guards every one, because not
   // every species ships every action -- falling through to idle, and to the
   // flat thumbnail if the sprite is missing entirely (no SD).
-  if (!(gBtlHideSprite & (1 << who)) && (btlPmd[who].loaded || thumbs.get(c.dex)))
-    uiGroundShadow(sx + 24, sy + 78 + (oy > 0 ? 0 : 0), 54, 0, 465);   // the platform btlSide promised: it stays when the creature lunges or sinks
-  if (btlPmd[who].loaded) {
+  if (btlPmd[who].has(PMD_IDLE)) {
     uint8_t act = PMD_IDLE;
     bool loop = true;
     uint32_t t = now;
-    if (now < btlHitUntil[who] && btlPmd[who].has(PMD_HURT)) {
-      act = PMD_HURT; loop = false; t = now - (btlHitUntil[who] - BTL_HIT_MS);
+    if (btlHitNow(who, now) && btlPmd[who].has(PMD_HURT)) {
+      act = PMD_HURT; loop = false; t = now - btlHitFrom[who];
     } else if (now < btlLungeUntil[who] && btlPmd[who].has(PMD_ATTACK)) {
       act = PMD_ATTACK; loop = false; t = now - (btlLungeUntil[who] - BTL_LUNGE_MS);
     }
-    // Your sprite stands below the foe's plate. A tall form (ELLOMEGA at 4x
-    // reached y 90) drops a scale step rather than covering the foe's HP.
-    int minTop = who == 0 ? BTL_FOE_PLATE_BOT + 4 : -999;
-    if (gBtlHideSprite & (1 << who)) return;   // tests: the frame without this sprite
-    drawPmdActMR(btlPmd[who], act, sx + 24 + ox, sy + 78 + oy, t, loop, false, 4, minTop, BTL_SPRITE_R);
+    uint8_t sc = btlScaleFor(btlPmd[who], act, who);
+    int feet = gy + oy;
+    if (act == PMD_ATTACK) {
+      // The attack keeps the idle pose's size and stands on the same ground:
+      // PMD's attack canvases are taller (a smaller scale) and many leap
+      // within them -- CHARIZARD's rose ~80 px, over the foe's plate. The
+      // lunge above is the movement; the frame's lowest pixel stays on the
+      // ground line it would have stood on.
+      sc = btlScaleFor(btlPmd[who], PMD_IDLE, who);
+      const PmdAct &a = btlPmd[who].acts[act];
+      const uint8_t *fr = a.data + (uint32_t)pmdFrameAt(a, t, loop) * a.w * a.h;
+      int lb = -1;
+      for (int r = a.h - 1; r >= 0 && lb < 0; r--)
+        for (int c = 0; c < a.w; c++) if (fr[r * a.w + c] != 0xFF) { lb = r; break; }
+      if (lb >= 0) feet += ((a.base ? a.base : a.h) - 1 - lb) * sc;
+    }
+    // the shake goes on after the fit: the fit pulls a foe near the bezel
+    // back in, and ate most of a +-4 px shake (measured -2/+1)
+    gPmdSilCol = UI_WHITE; gPmdPostDx = shake;
+    drawPmdActS(btlPmd[who], act, gx + ox, feet, t, loop, flash, sc,
+                who ? BTL_FOE_SPRITE_R : BTL_SPRITE_R);
+    gPmdSilCol = INK_K; gPmdPostDx = 0;
     return;
   }
   const uint8_t *th = thumbs.get(c.dex);
   if (!th) return;
-  if (gBtlHideSprite & (1 << who)) return;
-  if (now < btlHitUntil[who]) flash = ((btlHitUntil[who] - now) / 60) % 2 == 0;
-  drawThumbR(th, sx + ox, sy + oy, 3, flash, BTL_SPRITE_R);
+  drawThumbR(th, gx - 44 + ox + shake, gy - 88 + oy, 3, flash, who ? BTL_FOE_SPRITE_R : BTL_SPRITE_R);   // its 88 px cell, feet on the ground
+}
+// Where a hit lands: on the target, a little toward the attacker.
+void btlImpactPoint(uint8_t target, int *x, int *y) {
+  if (target) { *x = BTL_FOE_GX - 22; *y = BTL_FOE_GY - 40; }
+  else { *x = BTL_YOU_GX + 26; *y = BTL_YOU_GY - 52; }
+}
+// The burst at the contact point for the first BTL_BURST_MS of a hit: a
+// orange star with an ink rim that grows from 10 to 22 px, drawn with the gfx
+// primitives (they report to fbOp), ~40 px square, well inside the glass.
+static void btlBurst(uint8_t target, uint32_t now) {
+  if (!btlHitFrom[target] || !btlHitNow(target, now)) return;
+  uint32_t e = now - btlHitFrom[target];
+  if (e >= BTL_BURST_MS) return;
+  int cx, cy;
+  btlImpactPoint(target, &cx, &cy);
+  float R = 10.0f + 12.0f * e / BTL_BURST_MS, r = R * 0.45f;
+  int px[16], py[16];
+  for (int k = 0; k < 16; k++) {
+    float a = k * 3.14159265f / 8 + 0.2f;
+    float rr = (k % 2) ? r : R;
+    px[k] = cx + (int)lroundf(cosf(a) * rr); py[k] = cy + (int)lroundf(sinf(a) * rr);
+  }
+  for (int k = 0; k < 16; k++) gfx->fillTriangle(cx, cy, px[k], py[k], px[(k + 1) % 16], py[(k + 1) % 16], C565(0xFF, 0xB8, 0x30));
+  for (int k = 0; k < 16; k++) gfx->drawLine(px[k], py[k], px[(k + 1) % 16], py[(k + 1) % 16], UI_INK);
 }
 
 // Bars drain rather than snap: a hit that removes half your health should be
 // visible as it happens, not as a value that was already different.
 static void btlEaseBars() {
-  const uint16_t real[2] = { btlYou.hp, btlFoe.hp };
+  uint16_t real[2] = { btlYou.hp, btlFoe.hp };
+  if (btlMsgCount) {                      // the line on screen decides (v13)
+    if (millis() - btlMsgAt < BTL_DRAIN_DELAY_MS) return;
+    real[0] = btlMsgHp[0][0]; real[1] = btlMsgHp[0][1];
+  }
   for (int i = 0; i < 2; i++) {
     int diff = (int)real[i] - (int)btlHpShown[i];
     if (!diff) continue;
-    int step = diff / 5;
+    int step = diff / 4;
     if (!step) step = diff > 0 ? 1 : -1;
     btlHpShown[i] = (uint16_t)((int)btlHpShown[i] + step);
   }
 }
 
-// The moment the ladder builds toward. It used to be one more line in the same
-// message box as "It's super effective!", with the badge awarded silently.
+// v13k (NAVSYS 6 = A, R5): ONE result template for every outcome -- the
+// link win's layout (renderLan LINK_DONE): a size-3 title at y 54, one size-2
+// line at y 96, one picture at y 190, one green OK, and BACK in the strip.
+// What the win was worth beyond the picture is a row of reward chips (a white
+// pill, 1 px ink rim, a 28 px icon and a size-2 figure), not more lines.
+#define RES_TITLE_Y 54
+#define RES_LINE_Y 96
+#define RES_PIC_Y 190
+#define RES_OK_X 120        // the link result's AGAIN button (LAN_AGAIN_*), as OK
+#define RES_OK_Y 290
+#define RES_OK_W 226
+#define RES_OK_H 56
+#define RES_CHIP_H 36
+#define RES_CHIP_GYM_Y 270
+#define RES_CHIP_WILD_Y 262
+// A chip's width for its text: icon 28, 8 gap, the text, 12 px each side.
+int resChipW(const char *text) { return 12 + 28 + 8 + (int)strlen(text) * 12 + 12; }
+static void btlMenuIcon(int i, int cx, int cy, bool off);   // the battle menu's icons, below
+// icon: 0 badge (the region's first, small), 1..3 the stat trained (ATK, DEF,
+// SPEED), 10+k an item (k an ItemKey).
+static void resStatIcon(int which, int cx, int cy) {
+  // the TRAINING screen's own pictures (and NAVSYS_6_a_gym's): one stat, one
+  // picture everywhere -- the RUN arrow meant "flee", not "speed"
+  if (which == 0) iconFist(cx, cy);         // ATK
+  else if (which == 2) iconWing(cx, cy);    // SPEED: the blue wing
+  else iconShield(cx, cy);                  // DEF
+}
+void drawResChip(int cx, int cy, int icon, const char *text) {
+  int w = resChipW(text), x = cx - w / 2, y = cy - RES_CHIP_H / 2;
+  gfx->fillRoundRect(x, y, w, RES_CHIP_H, RES_CHIP_H / 2, UI_WHITE);
+  gfx->drawRoundRect(x, y, w, RES_CHIP_H, RES_CHIP_H / 2, UI_INK);
+  int icx = x + 12 + 14;
+  if (icon == 0) {
+    uint8_t reg = btlRegion < BADGE_REGIONS ? btlRegion : 0;
+    drawGymBadge(reg, 0, icx, cy, false, UI_WHITE);   // the badge shape, grey: "badges"
+  } else if (icon < 10) {
+    resStatIcon(icon - 1, icx, cy);
+  } else {
+    drawItemIcon((uint8_t)(icon - 10), icx, cy);
+  }
+  gfx->setTextColor(UI_INK);
+  gfx->setTextSize(2);
+  gfx->setCursor(x + 12 + 28 + 8, cy - 7);
+  gfx->print(text);
+}
+// The drops of a wild win or a catch as chips, one per kind of item, centred
+// on a row: "x1", "x2"...
+static void drawDropChips(int cy) {
+  uint8_t kinds[4], counts[4], n = 0;
+  for (uint8_t i = 0; i < wildDropN; i++) {
+    uint8_t k = wildDrops[i], j = 0;
+    while (j < n && kinds[j] != k) j++;
+    if (j == n) { if (n == 2) continue; kinds[n] = k; counts[n] = 0; n++; }   // two chips at most
+    counts[j]++;
+  }
+  if (!n) return;
+  char t[2][8]; int w[2], total = 0;
+  for (uint8_t j = 0; j < n; j++) { snprintf(t[j], sizeof t[j], "x%u", counts[j]); w[j] = resChipW(t[j]); total += w[j]; }
+  total += (n - 1) * 12;
+  int x = CX - total / 2;
+  for (uint8_t j = 0; j < n; j++) { drawResChip(x + w[j] / 2, cy, 10 + kinds[j], t[j]); x += w[j] + 12; }
+}
+// The creature of a wild result, standing at the picture's place.
+static void drawResCreature(int cx) {
+  const uint8_t *th = (btlFoe.dex > 0 && btlFoe.dex <= DEX_COUNT) ? thumbs.get(btlFoe.dex) : nullptr;
+  // filled to the picture's box like WILD's starters (drawThumbFit caps at 2x,
+  // which left a small creature a speck under a 3x badge's place)
+  if (th) drawThumbCell(th, cx - 52, RES_PIC_Y - 48, 104, 96, 0 /* DEXC_COLOUR */);
+}
+void resOkRect(int *x, int *y, int *w, int *h) { *x = RES_OK_X; *y = RES_OK_Y; *w = RES_OK_W; *h = RES_OK_H; }
+
 void renderWin() {
-  const Trainer &t = BTL_TRAINERS[btlTrainer];
   gfx->fillScreen(RGB565_BLACK);
   gfx->fillCircle(CX, CY, 231, UI_BG_DAY);
-
+  const char *title = T(btlResKind == RES_CATCH ? S_CAUGHT_TITLE : S_BTL_WIN);
   gfx->setTextColor(UI_TEXT_WARN);
   gfx->setTextSize(3);
-  gfx->setCursor(CX - strlen(T(S_BTL_WIN)) * 9, 54);
-  gfx->print(T(S_BTL_WIN));
+  gfx->setCursor(CX - (int)strlen(title) * 9, RES_TITLE_Y);
+  gfx->print(title);
 
   char l[40];
-  snprintf(l, sizeof(l), T(S_BTL_BEAT), t.name);
+  if (btlResKind == RES_GYM) snprintf(l, sizeof(l), T(S_BTL_BEAT), BTL_TRAINERS[btlTrainer].name);
+  else if (btlResKind == RES_CATCH) snprintf(l, sizeof(l), T(S_CAUGHT), btlFoe.name);
+  else snprintf(l, sizeof(l), T(S_BTL_BEAT), btlFoe.name);
   gfx->setTextColor(UI_INK);
   gfx->setTextSize(2);
-  gfx->setCursor(CX - (int)strlen(l) * 6, 96);
+  gfx->setCursor(CX - (int)strlen(l) * 6, RES_LINE_Y);
   gfx->print(l);
 
-  // the badge, large, with the hard-mode halo if that is how it was won
-  if (btlTrainer < TRAINER_GYMS) {
-    int by = 190;
-    if (btlHard) {
-      for (int r = 62; r >= 56; r--) gfx->drawCircle(CX, by, r, r % 2 ? 0xFEA0 : 0xFF60);
+  if (btlResKind == RES_GYM) {
+    // the badge, large, with the hard-mode halo if that is how it was won
+    if (btlTrainer < TRAINER_GYMS) {
+      int by = RES_PIC_Y;
+      if (btlHard) {
+        // the 7b hard ring, as on ME's badges: deep gold outside, lit gold inside
+        // (one meaning, one colour; the old 0xFEA0/0xFF60 was ~1.1:1 on cream)
+        for (int r = 62; r >= 56; r--) gfx->drawCircle(CX, by, r, r >= 59 ? BADGE_HALO_DEEP : BADGE_HALO_LIT);
+      }
+      const BadgeArt *a = badgeArtFor(btlRegion, btlTrainer);
+      if (a) {
+        for (int r = 0; r < BADGE_PX; r++)
+          for (int c = 0; c < BADGE_PX; c++) {
+            uint8_t v = a->idx[r * BADGE_PX + c];
+            if (v == 0xFF) continue;
+            // 3x, so it reads as a prize rather than a list entry
+            gfx->fillRect(CX - BADGE_PX * 3 / 2 + c * 3, by - BADGE_PX * 3 / 2 + r * 3,
+                          3, 3, a->pal[v]);
+          }
+      } else {
+        // This region has no badge art. Say so with a plain medal in the leader's
+        // type colour rather than borrowing another region's badge.
+        const Trainer &tr = TRAINER_SETS[btlRegion % GYM_REGIONS].list[btlTrainer];
+        gfx->fillCircle(CX, by, 26, typeColor(tr.type));
+        gfx->drawCircle(CX, by, 26, UI_INK);
+        char n[4];
+        snprintf(n, sizeof(n), "%u", (unsigned)(btlTrainer + 1));
+        gfx->setTextSize(3);
+        gfx->setTextColor(typeColorIsLight(tr.type) ? UI_INK : UI_WHITE);
+        gfx->setCursor(CX - (int)strlen(n) * 9, by - 11);
+        gfx->print(n);
+      }
     }
-    const BadgeArt *a = badgeArtFor(btlRegion, btlTrainer);
-    if (a) {
-      for (int r = 0; r < BADGE_PX; r++)
-        for (int c = 0; c < BADGE_PX; c++) {
-          uint8_t v = a->idx[r * BADGE_PX + c];
-          if (v == 0xFF) continue;
-          // 3x, so it reads as a prize rather than a list entry
-          gfx->fillRect(CX - BADGE_PX * 3 / 2 + c * 3, by - BADGE_PX * 3 / 2 + r * 3,
-                        3, 3, a->pal[v]);
-        }
+    // chips: the region's badges (3/8), and the training the win was worth
+    // (+N in the trained stat) or MAX when there was nowhere left to train
+    char bc[8];
+    snprintf(bc, sizeof bc, "%u/%u", (unsigned)pet.badgeCountIn(btlRegion, btlHard), (unsigned)TRAINER_GYMS);
+    bool stat = btlTrainGain || (btlPetIn && btlTrainer >= 0);
+    if (stat) {
+      char tg[8];
+      if (btlTrainGain) snprintf(tg, sizeof tg, "+%u", (unsigned)btlTrainGain);
+      else snprintf(tg, sizeof tg, "MAX");
+      drawResChip(CX - 64, RES_CHIP_GYM_Y, 0, bc);
+      drawResChip(CX + 70, RES_CHIP_GYM_Y, 1 + btlTrainWhich % 3, tg);
     } else {
-      // This region has no badge art. Say so with a plain medal in the leader's
-      // type colour rather than borrowing another region's badge.
-      const Trainer &tr = TRAINER_SETS[btlRegion % GYM_REGIONS].list[btlTrainer];
-      gfx->fillCircle(CX, by, 26, typeColor(tr.type));
-      gfx->drawCircle(CX, by, 26, UI_INK);
-      char n[4];
-      snprintf(n, sizeof(n), "%u", (unsigned)(btlTrainer + 1));
-      gfx->setTextSize(3);
-      gfx->setTextColor(typeColorIsLight(tr.type) ? UI_INK : UI_WHITE);
-      gfx->setCursor(CX - (int)strlen(n) * 9, by - 11);
-      gfx->print(n);
+      drawResChip(CX, RES_CHIP_GYM_Y, 0, bc);
     }
-    if (btlNewBadge) {
-      gfx->setTextColor(UI_TEXT_OK);
-      gfx->setTextSize(2);
-      gfx->setCursor(CX - strlen(T(S_BTL_NEWBADGE)) * 6, 286);
-      gfx->print(T(S_BTL_NEWBADGE));
-    }
+  } else if (btlResKind == RES_CATCH) {
+    drawResCreature(CX);
+    drawItemIcon(btlBallUsed ? btlBallUsed : (uint8_t)IT_POKEBALL, CX + 84, 222);   // the ball it went into, clear of the creature's box
+    drawDropChips(RES_CHIP_WILD_Y);
+  } else {
+    drawResCreature(CX);
+    drawDropChips(RES_CHIP_WILD_Y);
   }
-  snprintf(l, sizeof(l), T(S_BADGES_FMT), pet.badgeCountIn(btlRegion, btlHard));
+
+  // one green OK (any tap still leaves, as the win screen always did)
+  gfx->fillRoundRect(RES_OK_X, RES_OK_Y, RES_OK_W, RES_OK_H, 12, UI_BAR_OK);
+  gfx->drawRoundRect(RES_OK_X, RES_OK_Y, RES_OK_W, RES_OK_H, 12, UI_INK);
+  gfx->drawRoundRect(RES_OK_X + 1, RES_OK_Y + 1, RES_OK_W - 2, RES_OK_H - 2, 11, UI_INK);
   gfx->setTextColor(UI_INK);
-  gfx->setTextSize(2);
-  gfx->setCursor(CX - (int)strlen(l) * 6, 316);
-  gfx->print(l);
-
-  // what the win was worth beyond the badge
-  if (btlTrainGain) {
-    static const StrId NAMES[3] = { S_TR_ATK, S_TR_DEF, S_TR_SPE };
-    snprintf(l, sizeof(l), T(S_WIN_TRAIN_FMT),
-             T(NAMES[btlTrainWhich % 3]), btlTrainGain);
-    gfx->setTextColor(UI_TEXT_OK);
-    gfx->setTextSize(2);
-    gfx->setCursor(CX - (int)strlen(l) * 6, 344);
-    gfx->print(l);
-  } else if (btlPetIn && btlTrainer >= 0) {
-    gfx->setTextColor(UI_INK_SOFT);
-    printWrapC(T(S_WIN_MAXED), CX, 344, 2, 400, 1, 18);
-  }
-
-  gfx->setTextColor(UI_INK_SOFT);
-  gfx->setTextSize(2);
-  gfx->setCursor(CX - strlen(T(S_BACK)) * 6, 380);
-  gfx->print(T(S_BACK));
+  btlPrintBold(CX - (int)strlen(T(S_OK_BTN)) * 6, RES_OK_Y + 20, 2, T(S_OK_BTN));
+  uiChrome();
   gfx->flush();
 }
 
@@ -6697,8 +8644,7 @@ int btlCellText(int x, int y, const char *s) {
   gfx->setTextSize(2);
   int len = (int)strlen(s);
   if (len <= cols) {
-    gfx->setCursor(x + 8, y + 7);
-    gfx->print(s);
+    btlPrintBold(x + 8, y + 7, 2, s);   // v13: the cell's name bold, as the menu's labels
     return 1;
   }
   int cut = cols;
@@ -6712,18 +8658,96 @@ int btlCellText(int x, int y, const char *s) {
   int lb = (int)strlen(rest);
   if (lb > cols) lb = cols;
   memcpy(b, rest, lb); b[lb] = 0;
-  gfx->setCursor(x + 8, y + 5);
-  gfx->print(a);
-  gfx->setCursor(x + 8, y + 23);
-  gfx->print(b);
+  btlPrintBold(x + 8, y + 5, 2, a);
+  btlPrintBold(x + 8, y + 23, 2, b);
   return 2;
 }
 
 // A count or HP figure in the cell's bottom-right corner, size 2.
+// A fainted squad member's mark on its switch cell: a red inner rim and a
+// red FNT chip in the HP corner, white text (6:1 on UI_TEXT_BAD).
+#define BTL_FNT_W 50
+#define BTL_FNT_H 22
+void btlFaintChipRect(int x, int y, int *cx, int *cy, int *cw, int *ch) {
+  *cw = BTL_FNT_W; *ch = BTL_FNT_H;
+  *cx = x + BTL_CELL_W - 8 - BTL_FNT_W; *cy = y + BTL_CELL_H - 8 - BTL_FNT_H;
+}
+void drawBtlFaintMark(int x, int y) {
+  gfx->drawRoundRect(x + 2, y + 2, BTL_CELL_W - 4, BTL_CELL_H - 4, 8, UI_TEXT_BAD);
+  gfx->drawRoundRect(x + 3, y + 3, BTL_CELL_W - 6, BTL_CELL_H - 6, 7, UI_TEXT_BAD);
+  int cx, cy, cw, ch; btlFaintChipRect(x, y, &cx, &cy, &cw, &ch);
+  gfx->fillRoundRect(cx, cy, cw, ch, ch / 2, UI_TEXT_BAD);
+  gfx->setTextColor(UI_WHITE);
+  gfx->setTextSize(2);
+  gfx->setCursor(cx + (cw - 35) / 2, cy + (ch - 14) / 2);
+  gfx->print("FNT");
+}
 void btlCellCorner(int x, int y, const char *s) {
   gfx->setTextSize(2);
   gfx->setCursor(x + BTL_CELL_W - 8 - (int)strlen(s) * 12, y + BTL_CELL_H - 19);
   gfx->print(s);
+}
+
+// Original icons drawn from primitives (no sprites), 28 px square, centred
+// on (cx, cy): an impact burst, a satchel, three friends, a running arrow.
+// A child who cannot read yet picks by these and the colour.
+// `off`: the cell is disabled (the link bag). The icon still draws -- a
+// pre-reader finds BAG by its picture whether or not it works today -- as an
+// outline in the disabled ink over the disabled fill, never in colour.
+static void btlMenuIcon(int i, int cx, int cy, bool off = false) {
+  const uint16_t INK = off ? UI_DISABLED_TEXT : UI_INK;
+  auto paint = [off](uint16_t c) -> uint16_t { return off ? UI_TRACK : c; };
+  if (i == 0) {                                   // FIGHT: an 8-point burst
+    int ox[16], oy[16];
+    for (int k = 0; k < 16; k++) {
+      float a = k * 3.14159265f / 8 - 3.14159265f / 2;
+      float r = (k % 2) ? 6.0f : 14.0f;
+      ox[k] = cx + (int)lroundf(cosf(a) * r); oy[k] = cy + (int)lroundf(sinf(a) * r);
+    }
+    for (int k = 0; k < 16; k++) gfx->fillTriangle(cx, cy, ox[k], oy[k], ox[(k + 1) % 16], oy[(k + 1) % 16], paint(C565(0xFF, 0xE8, 0x70)));
+    for (int k = 0; k < 16; k++) gfx->drawLine(ox[k], oy[k], ox[(k + 1) % 16], oy[(k + 1) % 16], INK);
+  } else if (i == 1) {                            // BAG: a satchel with a handle
+    gfx->fillRoundRect(cx - 8, cy - 14, 16, 12, 5, INK);
+    gfx->fillRoundRect(cx - 4, cy - 10, 8, 8, 3, paint(BTLM_FILL[1]));
+    gfx->fillRoundRect(cx - 14, cy - 6, 28, 20, 6, paint(C565(0x9A, 0x62, 0x30)));
+    gfx->drawRoundRect(cx - 14, cy - 6, 28, 20, 6, INK);
+    gfx->fillRect(cx - 14, cy, 28, 3, INK);           // the flap
+    gfx->fillRect(cx - 3, cy, 6, 7, paint(C565(0xF8, 0xE0, 0x80)));
+    gfx->drawRect(cx - 3, cy, 6, 7, INK);
+  } else if (i == 2) {                            // PARTY: three friends
+    const int hx[3] = { cx - 9, cx + 9, cx }, hy[3] = { cy - 3, cy - 3, cy - 6 };
+    const int hr[3] = { 5, 5, 6 };
+    for (int k = 0; k < 3; k++) {
+      gfx->fillRoundRect(hx[k] - hr[k] - 2, hy[k] + hr[k] + 1, 2 * hr[k] + 5, 8, 4, paint(UI_WHITE));
+      gfx->drawRoundRect(hx[k] - hr[k] - 2, hy[k] + hr[k] + 1, 2 * hr[k] + 5, 8, 4, INK);
+      gfx->fillCircle(hx[k], hy[k], hr[k], paint(UI_WHITE));
+      gfx->drawCircle(hx[k], hy[k], hr[k], INK);
+    }
+  } else {                                        // RUN: an arrow with speed lines
+    gfx->fillRect(cx - 3, cy - 4, 10, 9, INK);
+    gfx->fillTriangle(cx + 5, cy - 11, cx + 5, cy + 11, cx + 15, cy, INK);
+    gfx->fillRect(cx - 15, cy - 9, 9, 3, INK);
+    gfx->fillRect(cx - 16, cy - 1, 10, 3, INK);
+    gfx->fillRect(cx - 15, cy + 7, 9, 3, INK);
+  }
+}
+
+// The narration box (v13): the shared dialog look -- white paper, an ink
+// rule, an 18 px radius, size-2 text -- and a size-2 down-triangle where
+// "tap..." was, the same mark the BACK pill uses. Wholly on the glass.
+#define BTL_MSG_X 72
+#define BTL_MSG_Y 266
+#define BTL_MSG_W 322
+#define BTL_MSG_H 122
+#define BTL_MSG_R 18
+void btlMsgBoxRect(int *x, int *y, int *w, int *h) { *x = BTL_MSG_X; *y = BTL_MSG_Y; *w = BTL_MSG_W; *h = BTL_MSG_H; }
+static void btlMsgBox() {
+  gfx->fillRoundRect(BTL_MSG_X, BTL_MSG_Y, BTL_MSG_W, BTL_MSG_H, BTL_MSG_R, UI_WHITE);
+  gfx->drawRoundRect(BTL_MSG_X, BTL_MSG_Y, BTL_MSG_W, BTL_MSG_H, BTL_MSG_R, UI_INK);
+}
+static void btlTapMark() {
+  int y = BTL_MSG_Y + BTL_MSG_H - 22;
+  gfx->fillTriangle(CX - 7, y, CX + 7, y, CX, y + 10, UI_INK);
 }
 
 void renderBattle() {
@@ -6735,10 +8759,24 @@ void renderBattle() {
   // contrast against it
   gfx->fillRect(0, 254, 466, 212, UI_BG_DAY);
 
-  // x=82 not 58: at y=60 the round bezel starts around x=77, and a longer
-  // name like BLASTOISE was losing its first characters off the edge
-  btlSide(82, BTL_FOE_TY, 300, 40, btlFoe, 1);  // foe reads top-left, sprite top-right
-  btlSide(250, 188, 76, 168, btlYou, 0);        // you read bottom-right, sprite bottom-left
+  // The floors, then the creatures, then the plates -- except a creature
+  // mid-lunge, which is drawn over the plates (it used to vanish behind the
+  // foe's plate on the way in). Then the burst where the hit lands.
+  uint32_t nowB = millis();
+  // the switch sheet (v13c) covers your side: it is not drawn at all
+  // v13k: and so does the bag's (its plate is drawn on the sheet)
+  bool mine = !((btlMenu == 2 || btlMenu == 3) && !btlMsgCount && !lanIsWaiting());
+  btlSide(btlFoe, 1, 0);
+  if (mine) btlSide(btlYou, 0, 0);
+  bool lunging[2] = { nowB < btlLungeUntil[0], nowB < btlLungeUntil[1] };
+  if (!lunging[1]) btlSide(btlFoe, 1, 1);   // the foe's sprite top-right, its plate top-left
+  if (!lunging[0] && mine) btlSide(btlYou, 0, 1);   // yours bottom-left, your plate bottom-right
+  btlPlate(btlFoe, 1);
+  if (mine) btlPlate(btlYou, 0);
+  if (lunging[1]) btlSide(btlFoe, 1, 1);
+  if (lunging[0] && mine) btlSide(btlYou, 0, 1);
+  btlBurst(1, nowB);
+  btlBurst(0, nowB);
 
   // Waiting on the other device. Without this the screen is identical to the
   // one where it is your turn, so a tap that has been sent and a tap that was
@@ -6748,11 +8786,12 @@ void renderBattle() {
     if (!lanWaitSince) lanWaitSince = millis();
   } else {
     lanWaitSince = 0;
-    lanQuitConfirm = false;   // the dialog cannot outlive the wait it belongs to
+    // the dialog cannot outlive the wait it belongs to (RUN's own ask, v13g,
+    // belongs to the menu and stays)
+    if (btlLeaveAskedInWait) { lanQuitConfirm = false; btlLeaveAskedInWait = false; }
   }
   if (lanWait && !btlMsgCount) {
-    gfx->fillRoundRect(BTL_GRID_X, BTL_GRID_Y, 328, BTL_GRID_H, 12, UI_WHITE);
-    gfx->drawRoundRect(BTL_GRID_X, BTL_GRID_Y, 328, BTL_GRID_H, 12, UI_INK);
+    btlMsgBox();
     gfx->setTextColor(UI_INK_SOFT);
     gfx->setTextSize(2);
     const char *w = T(S_LAN_WAITFOE);
@@ -6770,13 +8809,8 @@ void renderBattle() {
       gfx->setCursor(CX - (int)strlen(qb) * 6, BTL_BACK_Y + 14);
       gfx->print(qb);
     }
-    if (lanQuitConfirm) {
-      // leaving a link fight forfeits it and cannot be taken back: red
-      drawConfirmPanel(T(S_LAN_QUIT_Q), nullptr, nullptr, UI_BAR_BAD, T(S_YES), T(S_NO), true);
-    }
   } else if (btlMsgCount) {            // narration takes over the menu area
-    gfx->fillRoundRect(BTL_GRID_X, BTL_GRID_Y, 328, BTL_GRID_H, 12, UI_WHITE);
-    gfx->drawRoundRect(BTL_GRID_X, BTL_GRID_Y, 328, BTL_GRID_H, 12, UI_INK);
+    btlMsgBox();
     gfx->setTextColor(UI_INK);
     gfx->setTextSize(2);
     char lines[3][25] = {{0}};
@@ -6796,15 +8830,13 @@ void renderBattle() {
       p += take;
       lineCount++;
     }
-    int firstY = BTL_GRID_Y + 18 + (3 - lineCount) * 10;
+    // up to three lines, centred in the box above the tap mark
+    int firstY = BTL_MSG_Y + 16 + (3 - lineCount) * 12;
     for (uint8_t i = 0; i < lineCount; i++) {
       gfx->setCursor(CX - (int)strlen(lines[i]) * 6, firstY + i * 24);
       gfx->print(lines[i]);
     }
-    gfx->setTextColor(UI_INK_SOFT);
-    gfx->setTextSize(2);
-    gfx->setCursor(CX - 36, BTL_GRID_Y + BTL_GRID_H - 20);
-    gfx->print("tap...");
+    btlTapMark();
   } else if (btlMenu == 0) {
     // Four options on the 2x2 grid: FIGHT and BAG on top, POKEMON and RUN
     // below. FIGHT used to be a full-width row, which left nowhere for the bag;
@@ -6812,57 +8844,96 @@ void renderBattle() {
     // areas -- the same padding that fixed POKEMON being hard to press.
     const char *opt[4] = { T(S_FIGHT), T(S_BAG), T(S_BTL_SWITCH), T(S_BTL_RUN) };
     for (int i = 0; i < 4; i++) {
-      int x = BTL_CELL_X(i), y = BTL_CELL_Y(i);
+      int x, y, w, h;
+      btlMenuCellRect(i, &x, &y, &w, &h);
       // The bag is dead in a link fight: an item the peer was never told about
       // would desync the two devices, and the host is authoritative.
       bool live = !(i == 1 && btlLink);
-      gfx->fillRoundRect(x, y, BTL_CELL_W, BTL_CELL_H, 10, live ? UI_BG_DAY : UI_TRACK);
-      gfx->drawRoundRect(x, y, BTL_CELL_W, BTL_CELL_H, 10, live ? UI_INK : 0x8410);
-      gfx->setTextColor(live ? UI_INK : 0x8410);
-      gfx->setTextSize(2);
-      gfx->setCursor(x + (BTL_CELL_W - (int)strlen(opt[i]) * 12) / 2, y + 19);
-      gfx->print(opt[i]);
+      gfx->fillRoundRect(x, y, w, h, 16, live ? BTLM_FILL[i] : UI_TRACK);
+      gfx->drawRoundRect(x, y, w, h, 16, live ? UI_INK : UI_DISABLED_TEXT);
+      gfx->drawRoundRect(x + 1, y + 1, w - 2, h - 2, 15, live ? UI_INK : UI_DISABLED_TEXT);
+      // a 28 px icon over the word, 8 px apart, the pair centred in the cell
+      const int stack = BTLM_ICON + 8 + 14, top = y + (h - stack) / 2;
+      btlMenuIcon(i, x + w / 2, top + BTLM_ICON / 2, !live);
+      // the word size 2 bold, the house scale (the same as the move names)
+      int n = (int)strlen(opt[i]);
+      int tw = n * 12 - 1;
+      gfx->setTextColor(live ? UI_INK : UI_DISABLED_TEXT);   // the house disabled ink: #838183 on the track was 2.59:1; this is 4.67:1
+      btlPrintBold(x + (w - tw) / 2, top + BTLM_ICON + 8, 2, opt[i]);
     }
   } else if (btlMenu == 3) {
+    // v13k: the bag's sheet over your side, your plate on it, then the items
+    gfx->fillRect(0, BTLBAG_SHEET_Y, 466, 466 - BTLBAG_SHEET_Y, UI_BG_DAY);
     drawBtlBack();
+    btlPlate(btlYou, 0);
     // The battle bag: balls and medicine, never vitamins -- training is
     // permanent and belongs to the care sim.
     uint8_t shown = 0;
-    uint8_t n = bag.distinctCount();
-    for (uint8_t idx = 0; idx < n && shown < 4; idx++) {
-      ItemKey k = bag.keyAt(idx);
-      if (!itemUsableInBattle(k)) continue;
-      if (shown < btlBagPage * 4) { shown++; continue; }
-      int cell = shown - btlBagPage * 4;
-      if (cell >= 4) break;
-      int x = BTL_CELL_X(cell), y = BTL_CELL_Y(cell);
-      bool live = !itemIsBall(k) || btlWild;   // a ball needs a wild target
-      gfx->fillRoundRect(x, y, BTL_CELL_W, BTL_CELL_H, 10, live ? UI_BG_DAY : UI_TRACK);
-      gfx->drawRoundRect(x, y, BTL_CELL_W, BTL_CELL_H, 10, live ? UI_INK : 0x8410);
-      gfx->setTextColor(live ? UI_INK : 0x8410);
-      btlCellText(x, y, itemEntry(k).name);
+    if (btlBagPage >= btlBagPages()) btlBagPage = 0;
+    for (int cell = 0; cell < BTLBAG_PER_PAGE; cell++) {
+      int item = btlBagCellItem(cell);
+      if (item == BTLBAG_NONE) continue;
+      int x, y, w, h; btlBagCellRect(cell, &x, &y, &w, &h);
+      ItemKey k = (ItemKey)item;
+      bool live = btlBagLive(k);   // a ball needs a wild target
+      gfx->fillRoundRect(x, y, w, h, 10, live ? UI_BG_DAY : UI_TRACK);
+      gfx->drawRoundRect(x, y, w, h, 10, live ? UI_INK : UI_DISABLED_TEXT);
+      // the picture top-left, in its own colours either way (no faded art);
+      // the count in the bottom-right corner, as on every battle cell
+      const int icx = x + 6 + ITEM_DISC_R, icy = y + 6 + ITEM_DISC_R;
+      drawItemIcon(k, icx, icy);
+      uint16_t ink = live ? UI_INK : UI_DISABLED_TEXT;   // the house disabled ink: 4.67:1 on the track
+      gfx->setTextColor(ink);
       char cnt[8];
       snprintf(cnt, sizeof(cnt), "x%u", bag.count(k));
-      btlCellCorner(x, y, cnt);
+      gfx->setTextSize(2);
+      gfx->setCursor(x + w - 8 - ((int)strlen(cnt) * 12 - 2), y + h - 8 - 14);
+      gfx->print(cnt);
+      // the name beside the picture, a word a line (two at most), bold
+      const char *nm = itemEntry(k).name;
+      char l1[16], l2[16] = "";
+      const char *sp = strchr(nm, ' ');
+      if (sp) { snprintf(l1, sizeof l1, "%.*s", (int)(sp - nm), nm); snprintf(l2, sizeof l2, "%s", sp + 1); }
+      else snprintf(l1, sizeof l1, "%s", nm);
+      const int tx = x + 6 + 2 * ITEM_DISC_R + 6, room = x + w - 6 - tx;
+      const int lines = l2[0] ? 2 : 1, ty0 = icy - (lines * 14 + (lines - 1) * 6) / 2;
+      for (int li = 0; li < lines; li++) {
+        const char *t = li ? l2 : l1;
+        int st = fitStep((int)strlen(t), room);
+        gfx->setTextColor(ink);
+        if (st == 0) btlPrintBold(tx, ty0 + li * 20, 2, t);
+        else printFit(t, tx, ty0 + li * 20, st);
+      }
       shown++;
     }
     if (!shown) {
       gfx->setTextColor(UI_INK_SOFT);
       gfx->setTextSize(2);
-      gfx->setCursor(CX - (int)strlen(T(S_BAG_EMPTY)) * 6, BTL_GRID_Y + 40);
+      gfx->setCursor(CX - (int)strlen(T(S_BAG_EMPTY)) * 6, BTLBAG_Y0 + 60);
       gfx->print(T(S_BAG_EMPTY));
     }
+    uiDrawRimPageTabs();   // v13k R1: the side tabs page the bag (wrap)
   } else if (btlMenu == 2) {
+    // the sheet over your side, then the whole squad on it (v13c: all six)
+    gfx->fillRect(0, BTL_SW_SHEET_Y, 466, 466 - BTL_SW_SHEET_Y, UI_BG_DAY);
     drawBtlBack();
     // who to bring on instead; the current one and anything fainted is inert
-    for (uint8_t i = 0; i < btlSquadN && i < 4; i++) {
-      int x = BTL_CELL_X(i), y = BTL_CELL_Y(i);
+    for (uint8_t i = 0; i < btlSquadN && i < BTL_SW_SLOTS; i++) {
+      int x, y, w, h;
+      btlSwitchCellRect(i, &x, &y, &w, &h);
       const Combatant &m = (i == btlSquadAt) ? btlYou : btlSquad[i];
       bool usable = (i != btlSquadAt) && !m.fainted();
       gfx->fillRoundRect(x, y, BTL_CELL_W, BTL_CELL_H, 10, usable ? UI_BG_DAY : UI_TRACK);
-      gfx->drawRoundRect(x, y, BTL_CELL_W, BTL_CELL_H, 10, usable ? UI_INK : 0x8410);
-      gfx->setTextColor(usable ? UI_INK : 0x8410);
+      gfx->drawRoundRect(x, y, BTL_CELL_W, BTL_CELL_H, 10, usable ? UI_INK : UI_DISABLED_TEXT);
+      gfx->setTextColor(usable ? UI_INK : UI_DISABLED_TEXT);   // #838183 on the track was 2.59:1; the house disabled ink is 4.67:1
       btlCellText(x, y, m.name);
+      if (i != btlSquadAt && m.fainted()) {
+        // v13d: fainted is not "already out". Both were the same grey cell;
+        // a fainted one now wears a red rim and a red FNT chip where its HP
+        // was (the games' own word, English everywhere like the type names)
+        drawBtlFaintMark(x, y);
+        continue;
+      }
       char hp[20];
       snprintf(hp, sizeof(hp), "%u/%u", m.hp, m.maxHp);
       btlCellCorner(x, y, hp);
@@ -6889,7 +8960,7 @@ void renderBattle() {
       if (lines < 2) {
         bool top = 8 + (int)strlen(mn) * 12 + 6 <= BTL_CELL_W - 8 - 42;
         if (top) drawPowerBar(barR, y + 10, MOVE_TBL[mv].power, st);
-        drawTypeDot(x + 15, y + 41, ty, 6);
+        drawTypeDot(x + 15, y + 41, ty, TYPE_DOT_R);
         gfx->setTextColor(UI_INK);
         gfx->setTextSize(2);
         gfx->setCursor(x + 27, y + 34);
@@ -6898,20 +8969,42 @@ void renderBattle() {
         snprintf(t3, sizeof(t3), "%.3s", tn);
         // beside the bar the type keeps 6 letters, or its first three
         gfx->print(top || strlen(tn) <= 6 ? tn : t3);
+  // v13g: leaving a fight asks first -- the link's QUIT after a long wait and
+  // RUN in every fight, through one dialog (btlAskLeave / btlLeaveTap)
         if (!top) drawPowerBar(barR, y + 37, MOVE_TBL[mv].power, st);
       } else {
         drawPowerBar(x + 50, y + 41, MOVE_TBL[mv].power, st);
-        drawTypeDot(x + BTL_CELL_W - 13, y + BTL_CELL_H - 13, ty, 6);
+        drawTypeDot(x + BTL_CELL_W - 13, y + BTL_CELL_H - 13, ty, TYPE_DOT_R);
       }
     }
   }
+  // v13g: leaving a fight asks first -- the link's QUIT after a long wait and
+  // RUN in every fight, through one dialog (btlAskLeave / btlLeaveTap)
+  if (lanQuitConfirm) btlDrawLeaveConfirm();
   uiDrawNavHint();   // "Finish here first", when back was refused (v11)
   gfx->flush();
 }
 
 // Brings on the flagged replacement and starts its entrance.
+// Whether a due swap has a next creature to send, asked of the live indices
+// rather than of the moment the swap was flagged: btlResolve() checks this
+// before flagging, but the swap lands a tap later, and btlFoeAt / btlSquadAt
+// then index fixed arrays (t.team, btlSquad) with no bound of their own.
+// v13q r2: a swap with no next creature ends there instead of reading past
+// the trainer's team.
+bool btlSwapHasNext(int8_t who) {
+  if (who == 1 && btlLink) return btlFoeAt < btlFoeSquadN;
+  if (who == 1) {
+    if (btlTrainer < 0) return false;
+    const Trainer &t = BTL_TRAINERS[btlTrainer];
+    return btlFoeAt + 1 < t.count && btlFoeAt + 1 < TRAINER_TEAM_MAX;
+  }
+  if (who == 0) return btlSquadAt + 1 < btlSquadN;
+  return false;
+}
 static void btlDoSwap() {
   uint32_t now = millis();
+  if (!btlSwapHasNext(btlSwapWho)) { btlSwapWho = -1; return; }
   if (btlSwapWho == 1 && btlLink) {
     btlFoeSquad[btlFoeAt] = btlFoe;
     // the next one still standing, not simply the next index
@@ -6922,7 +9015,7 @@ static void btlDoSwap() {
     btlFoe = btlFoeSquad[btlFoeAt];
     btlHpShown[1] = btlFoe.hp;
     btlSyncSprite(1, btlFoe);
-    btlLungeUntil[1] = btlHitUntil[1] = btlFaintUntil[1] = 0;
+    btlLungeUntil[1] = btlHitUntil[1] = btlFaintUntil[1] = btlHitFrom[1] = 0; btlFaintPend[1] = false;
     btlEnterUntil[1] = now + BTL_ENTER_MS;
     btlSay(T(S_BTL_SENDS), lan.peerName, btlFoe.name);
   } else if (btlSwapWho == 1) {
@@ -6932,7 +9025,7 @@ static void btlDoSwap() {
                    btlHard ? HARD_IV : EASY_IV);
     btlHpShown[1] = btlFoe.maxHp;
     btlSyncSprite(1, btlFoe);
-    btlLungeUntil[1] = btlHitUntil[1] = btlFaintUntil[1] = 0;
+    btlLungeUntil[1] = btlHitUntil[1] = btlFaintUntil[1] = btlHitFrom[1] = 0; btlFaintPend[1] = false;
     btlEnterUntil[1] = now + BTL_ENTER_MS;
     btlSay(T(S_BTL_SENDS), t.name, btlFoe.name);
   } else if (btlSwapWho == 0) {
@@ -6941,7 +9034,7 @@ static void btlDoSwap() {
     btlYou = btlSquad[btlSquadAt];
     btlHpShown[0] = btlYou.hp;
     btlSyncSprite(0, btlYou);
-    btlLungeUntil[0] = btlHitUntil[0] = btlFaintUntil[0] = 0;
+    btlLungeUntil[0] = btlHitUntil[0] = btlFaintUntil[0] = btlHitFrom[0] = 0; btlFaintPend[0] = false;
     btlEnterUntil[0] = now + BTL_ENTER_MS;
     btlSay(T(S_BTL_GO), btlYou.name);
   }
@@ -6957,7 +9050,7 @@ static void btlSwitchTo(uint8_t i) {
   btlYou = btlSquad[i];
   btlHpShown[0] = btlYou.hp;
   btlSyncSprite(0, btlYou);
-  btlLungeUntil[0] = btlHitUntil[0] = btlFaintUntil[0] = 0;
+  btlLungeUntil[0] = btlHitUntil[0] = btlFaintUntil[0] = btlHitFrom[0] = 0; btlFaintPend[0] = false;
   btlEnterUntil[0] = millis() + BTL_ENTER_MS;
   btlMenu = 0;
   btlSay(T(S_BTL_GO), btlYou.name);
@@ -6975,19 +9068,26 @@ int btlCellIndexAt(int16_t x, int16_t y) {
 // v12d: the shared pill, drawn 14 px lower than on the other screens (y 402..446)
 // so the move grid above it (ends y 386) has a 16 px gap and the bottom row's
 // hit band (ends y 392) stops short of the pill's hit area (from y 396).
-#define BTL_PILL_DY 402
-#define BTL_BACK_HIT_Y 396
+// v13f (the owner's decision after the v13e gate): the battle's sub-screens use
+// the same I2 strip as every inside screen -- "v BACK" and the parent's name
+// (BATTLE) on the ink band at y 406 -- and the white pill is gone. The strip is
+// the hit area too (uiNavStripAt: its whole chord, y 406 down to the glass), NOT
+// the finger column BACK has elsewhere: that column (y >= 372) would sit on the
+// bottom row of cells, which end at y 386 (hit band 392). Move grid, switch sheet
+// and bag all end above y 392, so nothing overlaps the strip.
 static void drawBtlBack() {
-  uiDrawBackPillAt(BTL_PILL_DY);
+  uiDrawInsideStrip();
+}
+
+// The strip's hit rect and nothing else. Not static, so a test can ask it
+// directly: a tap beside the strip on the move list also falls through to
+// "off the grid goes back", so btlMenu alone cannot tell the two apart.
+bool btlBackHit(int16_t x, int16_t y) {
+  return uiNavStripAt(x, y);
 }
 
 static bool btlBackTap(int16_t x, int16_t y) {
-  // the pill is drawn y 402..446; the hit area is its column from y 396 down to
-  // the glass edge, plus the old chip's rect (y 396..440)
-  bool inOld = x >= BTL_BACK_X && x <= BTL_BACK_X + BTL_BACK_W &&
-               y >= BTL_BACK_Y && y <= BTL_BACK_Y + BTL_BACK_H;
-  bool inPill = x >= NAV_BACK_X && x < NAV_BACK_X + NAV_BACK_W && y >= BTL_BACK_HIT_Y;
-  if (!inOld && !inPill) return false;
+  if (!btlBackHit(x, y)) return false;
   btlMenu = 0;
   uiOk();
   return true;
@@ -7028,13 +9128,74 @@ static void btlRun() {
   btlMenu = 0;
 }
 
+// v13g (NAVSYS 5, option A): leaving a fight asks first. RUN used to call
+// btlRun() at once, and on a sub-screen the strip's BACK (x 167..299, y
+// 372..466) sits under the menu's RUN cell (x >= 233, y 338..465): a double or
+// bounced tap on BACK came back up on RUN and ran away. RUN now opens the link
+// fight's QUIT dialog -- the same flag, the same panel, the same tap handler --
+// so there is one way to leave a fight and one confirm for it. Leaving is red
+// (it ends the fight); NO goes back to the menu.
+static void btlAskLeave(bool fromWait) {
+  uiOk();
+  lanQuitConfirm = true;
+  btlLeaveAskedInWait = fromWait;
+}
+bool uiBtlLeaveAsking() { return lanQuitConfirm; }
+static void btlDrawLeaveConfirm() {
+  // a link fight forfeits; elsewhere it is a run, with RUN's own icon over it
+  extern int gDlgPictureH, gDlgPictureY;
+  if (btlLink) {
+    drawConfirmPanel(T(S_LAN_QUIT_Q), nullptr, nullptr, UI_BAR_BAD, T(S_YES), T(S_NO), true);
+    return;
+  }
+  gDlgPictureH = BTLM_ICON + 12;
+  drawConfirmPanel(T(S_RUN_Q), nullptr, nullptr, UI_BAR_BAD, T(S_YES), T(S_NO), true);
+  btlMenuIcon(3, CX, gDlgPictureY + BTLM_ICON / 2);
+  gDlgPictureH = 0;
+}
+// The dialog's taps; true when it took the tap (it is modal: a miss is eaten).
+static bool btlLeaveTap(int16_t x, int16_t y) {
+  if (!lanQuitConfirm) return false;
+  int hit = uiConfirmHit(x, y);
+  if (hit == 1) {                         // YES -- leave (a wild fight still rolls to escape)
+    lanQuitConfirm = false; btlLeaveAskedInWait = false;
+    btlRun();
+    return true;
+  }
+  if (hit == 2) {                         // NO -- back to the menu
+    lanQuitConfirm = false; btlLeaveAskedInWait = false;
+    btlMenu = 0;
+    uiOk();
+  }
+  return true;
+}
+
+// v13g: after the battle screen changes (a sub-screen closes, the dialog
+// opens or closes) taps are ignored for BTL_TAP_GUARD_MS, so a bounce or a
+// double tap cannot land on whatever just appeared under the finger.
+#define BTL_TAP_GUARD_MS 250
+static void battleTapInner(int16_t x, int16_t y);
 void battleTap(int16_t x, int16_t y) {
-  if (btlWinUntil) {          // dismiss the win screen and leave the fight
+  if (btlChangedSet && (uint32_t)(millis() - btlChangedAt) < BTL_TAP_GUARD_MS) return;
+  uint8_t m0 = btlMenu; bool c0 = lanQuitConfirm, o0 = battleOpen;
+  battleTapInner(x, y);
+  if (battleOpen && o0 && (btlMenu != m0 || lanQuitConfirm != c0)) { btlChangedAt = millis(); btlChangedSet = true; }
+}
+uint32_t uiBtlTapGuardMs() { return BTL_TAP_GUARD_MS; }
+// The result screen's OK (any tap), BACK and a swipe down: leave the fight.
+void btlResultDismiss() {
     uiOk();
     btlWinUntil = 0;
     btlFreeSprites();
     audioMusic(MUS_NONE);
     battleOpen = false;
+    // v13k (R5): OK goes back to where the fight began, as the strip says --
+    // the ladder (the next leader is one tap away) or WILD (go again). It used
+    // to drop you on home.
+    if (!btlLink) {
+      if (btlWild) exploreOpen = true;
+      else if (btlResKind == RES_GYM) { gymOpen = true; gymPick = false; gymRegion = btlRegion; gymPage = gymNextPage(); }
+    }
     btlWild = false;
     // lanLeave() tears down the radio (ESP-NOW + WiFi off) and resets
     // lan.state to LINK_OFF. btlRun()'s own exit does this; this one and the
@@ -7042,14 +9203,31 @@ void battleTap(int16_t x, int16_t y) {
     // wherever the fight left it every time a link battle was dismissed from
     // here instead -- see lanLeave()'s own comment.
     if (btlLink) { lanLeave(); btlLink = false; lanOpen = true; }
+}
+static void battleTapInner(int16_t x, int16_t y) {
+  if (btlWinUntil) {          // dismiss the win screen and leave the fight
+    btlResultDismiss();
     return;
   }
   if (btlMsgCount) {          // one readable event per tap; never skip queued text
     uiOk();
-    for (uint8_t i = 1; i < btlMsgCount; i++)
+    for (uint8_t i = 1; i < btlMsgCount; i++) {
       memcpy(btlMsg[i - 1], btlMsg[i], sizeof(btlMsg[0]));
+      btlMsgHp[i - 1][0] = btlMsgHp[i][0]; btlMsgHp[i - 1][1] = btlMsgHp[i][1];
+    }
+    for (uint8_t i = 1; i < btlMsgCount; i++) btlMsgAnim[i - 1] = btlMsgAnim[i];
     btlMsgCount--;
+    btlMsgAt = millis();
+    if (btlMsgCount) btlAnimStart(btlMsgAnim[0]);
+    else btlFaintFlush();
     if (btlMsgCount) return;
+    // v13k (R5): a wild win or a catch ends on the result screen once its last
+    // line has been read, as a gym win does
+    if (btlOver && btlWon && btlWild && !btlLink) {
+      btlFreeSprites();
+      btlWinUntil = millis() + 60000;
+      return;
+    }
     if (btlOver) {
       btlFreeSprites();
       // A wild win or catch never sets btlWinUntil (that is trainer-only, see
@@ -7072,19 +9250,7 @@ void battleTap(int16_t x, int16_t y) {
     if (btlSwapWho >= 0) btlDoSwap();   // the replacement arrives on this beat
     return;
   }
-  if (lanQuitConfirm) {
-    int hit = uiConfirmHit(x, y);
-    if (hit == 1) {                         // YES -- leave for good
-      lanQuitConfirm = false;
-      btlRun();      // a link fight is never wild, so this IS the LAN exit path
-      return;
-    }
-    if (hit == 2) {                         // NO
-      lanQuitConfirm = false;
-      uiOk();
-    }
-    return;   // modal: a miss must not fall through to whatever is underneath
-  }
+  if (btlLeaveTap(x, y)) return;   // modal: a miss must not fall through
   if (lanIsWaiting()) {
     // Nothing else on this screen may respond while purely waiting on the
     // rival -- the four cells underneath the wait panel are still hit-tested
@@ -7093,38 +9259,33 @@ void battleTap(int16_t x, int16_t y) {
     if (millis() - lanWaitSince >= LAN_QUIT_AFTER_MS &&
         x >= BTL_BACK_X && x <= BTL_BACK_X + BTL_BACK_W &&
         y >= BTL_BACK_Y && y <= BTL_BACK_Y + BTL_BACK_H) {
-      uiOk();
-      lanQuitConfirm = true;
+      btlAskLeave(true);
     }
     return;
   }
   if (btlMenu == 0) {
-    if (btlCellHit(0, x, y)) { uiOk(); btlMenu = 1; return; }   // FIGHT
-    if (btlCellHit(1, x, y)) {
+    int mi = btlMenuIndexAt(x, y);
+    if (mi == 0) { uiOk(); btlMenu = 1; return; }   // FIGHT
+    if (mi == 1) {
       if (btlLink) { uiDeny(); return; }   // see renderBattle
       uiOk(); btlMenu = 3; btlBagPage = 0; return;
     }
-    if (btlCellHit(2, x, y)) { uiOk(); btlMenu = 2; return; }
-    if (btlCellHit(3, x, y)) { btlRun(); return; }
+    if (mi == 2) { uiOk(); btlMenu = 2; return; }
+    if (mi == 3) { btlAskLeave(false); return; }   // v13g: asks first
     return;
   }
   if (btlMenu == 3) {
     if (btlBackTap(x, y)) return;
-    uint8_t shown = 0;
-    uint8_t n = bag.distinctCount();
-    for (uint8_t idx = 0; idx < n; idx++) {
-      ItemKey k = bag.keyAt(idx);
-      if (!itemUsableInBattle(k)) continue;
-      if (shown < btlBagPage * 4) { shown++; continue; }
-      int cell = shown - btlBagPage * 4;
-      if (cell >= 4) break;
-      shown++;
-      if (!btlCellHit(cell, x, y)) continue;
+    if (int dir = uiPagerTabAt(x, y)) { uiPageBy(dir, true); return; }   // v13k R1 tabs (wrap)
+    int cell = btlBagCellAt(x, y);
+    int item = cell >= 0 ? btlBagCellItem(cell) : BTLBAG_NONE;
+    if (item != BTLBAG_NONE) {
+      ItemKey k = (ItemKey)item;
       // ONE predicate decides whether a ball may be thrown, and the draw above
       // asks the same one -- a greyed cell that still worked is the exact fault
       // uiButtonDisabled() exists to prevent on the home row.
       if (itemIsBall(k)) {
-        if (!btlWild) { uiDeny(); return; }
+        if (!btlBagLive(k)) { uiDeny(); return; }
         btlThrowBall(k);
       } else {
         btlUseItem(k);
@@ -7137,8 +9298,9 @@ void battleTap(int16_t x, int16_t y) {
   }
   if (btlMenu == 2) {
     if (btlBackTap(x, y)) return;
-    for (uint8_t i = 0; i < btlSquadN && i < 4; i++) {
-      if (!btlCellHit(i, x, y)) continue;
+    int hit = btlSwitchIndexAt(x, y);
+    for (uint8_t i = 0; i < btlSquadN && i < BTL_SW_SLOTS; i++) {
+      if (hit != i) continue;
       const Combatant &m = (i == btlSquadAt) ? btlYou : btlSquad[i];
       if (i == btlSquadAt || m.fainted()) { uiDeny(); return; }
       uiOk();
@@ -7195,6 +9357,23 @@ void battleTap(int16_t x, int16_t y) {
 // Page 1: who you are -- avatar, badges, totals. Tap the avatar to cycle it;
 // the four sprites are hand-drawn (see species.h) because SpriteCollab has no
 // trainer art and ripped sprites would be unlicensed.
+// The pencil chip (v13d): a small white disc, ink rim, a pencil -- "you can
+// change this", without words a pre-reader cannot read. Centred on (cx, cy).
+#define PENCIL_CHIP_R 12
+void drawPencilChip(int cx, int cy) {
+  gfx->fillCircle(cx, cy, PENCIL_CHIP_R, UI_WHITE);
+  gfx->drawCircle(cx, cy, PENCIL_CHIP_R, UI_INK);
+  gfx->drawCircle(cx, cy, PENCIL_CHIP_R - 1, UI_INK);
+  for (int k = -2; k <= 2; k++)                       // the body, 45 degrees
+    gfx->drawLine(cx - 4 + k / 2, cy + 4 + (k - k / 2), cx + 5 + k / 2, cy - 5 + (k - k / 2), UI_BAR_WARN);
+  gfx->drawLine(cx - 6, cy + 6, cx - 3, cy + 3, UI_INK);     // the tip
+  gfx->drawLine(cx - 6, cy + 5, cx - 4, cy + 3, UI_INK);
+  gfx->fillRect(cx + 4, cy - 7, 3, 3, UI_TEXT_BAD);          // the eraser
+}
+// The player card's avatar rim: the 48 px sprite at (CX - 24, 70) plus 6 px.
+void uiPlayerAvatarRim(int *x, int *y, int *w, int *h) {
+  *x = CX - AVATAR_PX * 3 / 2 - 6; *y = 64; *w = AVATAR_PX * 3 + 12; *h = AVATAR_PX * 3 + 12;
+}
 static void renderPlayerBadges() {
   // the player's name if they have set one, the generic title if not; either
   // way tapping it opens the keyboard
@@ -7203,6 +9382,9 @@ static void renderPlayerBadges() {
   gfx->setTextSize(3);
   gfx->setCursor(CX - (int)strlen(tn) * 9, 40);
   gfx->print(tn);
+  // v13d: the pencil says the name can be changed -- on page 0, where the
+  // tap that renames is live
+  if (playerPage == 0) drawPencilChip(CX + (int)strlen(tn) * 9 + 18, 50);
 
   // Pages 1 and 2 are the other regions' ladders: name them, and drop the
   // avatar so the badges have the room. Only page 0 is "you".
@@ -7216,18 +9398,18 @@ static void renderPlayerBadges() {
     // 3x, not 4x: the name and the hint under it are size 2 now (they were
     // 7 px) and the badge rows start at y 163
     drawAvatar(pet.avatar, CX - AVATAR_PX * 3 / 2, 70, 3);
-    // the sprite alone is not always obvious at 16x16, so it is named --
-    // unless the trainer name at the top already says it (a picked character
-    // sets both), which printed the same name twice
-    const char *an = AVATARS[pet.avatar % AVATAR_COUNT].name;
-    if (strcmp(an, pet.trainerName) != 0) {
-      gfx->setTextColor(UI_INK);
-      gfx->setTextSize(2);
-      gfx->setCursor(CX - (int)strlen(an) * 6, 122);
-      gfx->print(an);
+    // v13d: a tappable thing looks tappable -- an ink rim and a pencil chip
+    // where "tap: change avatar" used to be written for a reader
+    {
+      int ax, ay, aw, ah; uiPlayerAvatarRim(&ax, &ay, &aw, &ah);
+      gfx->drawRoundRect(ax, ay, aw, ah, 10, UI_INK);
+      gfx->drawRoundRect(ax + 1, ay + 1, aw - 2, ah - 2, 9, UI_INK);
+      drawPencilChip(ax + aw - 2, ay + ah - 2);
     }
-    gfx->setTextColor(UI_INK_SOFT);
-    printWrapC(T(S_AVATAR_HINT), CX, 142, 2, 380, 1, 18);
+    // v13d (D8): no caption under the avatar. It named the CHARACTER
+    // (DENIS) under a title naming the TRAINER (DYLAN) -- to a child, two
+    // people on one card. One name per card: the title. Character names
+    // appear on the picker ("WHO ARE YOU?") only.
   }
 
   // The real badges, 2x4. Unearned ones draw as a faint outline so the shape
@@ -7239,14 +9421,17 @@ static void renderPlayerBadges() {
     if (hard) {
       // Beaten on hard: a golden halo. Concentric rings, not a filled disc --
       // a disc sat behind the art and read as a gold coin rather than a glow.
-      gfx->drawCircle(bx, by, 25, 0xFDE0);
-      gfx->drawCircle(bx, by, 24, 0xFEA0);
-      gfx->drawCircle(bx, by, 23, 0xFF60);
-      gfx->drawCircle(bx, by, 22, 0xFEA0);
-      gfx->drawCircle(bx, by, 21, 0xFDE0);
+      // v13k (NAVSYS 7b A): a HARD ring, deep gold outside and lit gold
+      // inside (2 px each), so it reads as gold on cream -- the old pale
+      // yellows were 1.2:1 against the page and read as a smudge.
+      gfx->drawCircle(bx, by, 25, BADGE_HALO_DEEP);
+      gfx->drawCircle(bx, by, 24, BADGE_HALO_DEEP);
+      gfx->drawCircle(bx, by, 23, BADGE_HALO_LIT);
+      gfx->drawCircle(bx, by, 22, BADGE_HALO_LIT);
     }
-    if (!got) {
-      gfx->drawCircle(bx, by, 20, UI_TRACK);
+    if (!got) {   // v13e: UI_TRACK here was 1.30:1 on cream -- all but invisible
+      gfx->drawCircle(bx, by, 20, BADGE_EDGE_GREY);
+      gfx->drawCircle(bx, by, 19, BADGE_EDGE_GREY);
       continue;
     }
     const BadgeArt *a = badgeArtFor(playerBadgeRegion, i);
@@ -7268,9 +9453,9 @@ static void renderPlayerBadges() {
   snprintf(l, sizeof(l), T(S_STREAK_FMT), pet.streak, pet.bestStreak);
   gfx->setCursor(CX - (int)strlen(l) * 6, 286);
   gfx->print(l);
-  snprintf(l, sizeof(l), T(S_POKEDEX_FMT), pet.registeredCount(), DEX_COUNT);
-  gfx->setCursor(CX - (int)strlen(l) * 6, 312);
-  gfx->print(l);
+  drawDexCount(CX - uiDexCountW() / 2, 312, UI_INK);   // the ball and n/N (M2)
+  gfx->setTextColor(UI_INK);
+  gfx->setTextSize(2);
   snprintf(l, sizeof(l), T(S_PARTY_FMT), party.count());
   gfx->setCursor(CX - (int)strlen(l) * 6, 338);
   gfx->print(l);
@@ -7280,41 +9465,94 @@ static void renderPlayerBadges() {
 // the player, since totalMedals accumulates across every pet you raise.
 #define MED_CELL_W 130
 #define MED_CELL_H 48
+// v13f: the page has no title of its own (the strip says MEDALS n/8, the one
+// name), so the four rows sit 22 px higher: centred between the glass top and
+// the strip instead of hanging under an empty band.
+#define MED_TOP 74
 void uiMedalCellRect(int i, int *x, int *y, int *w, int *h) {
   *w = MED_CELL_W; *h = MED_CELL_H;
   *x = NAV_CONTENT_X0 + (i % 2) * (NAV_CONTENT_X1 - NAV_CONTENT_X0 - MED_CELL_W);
-  *y = 96 + (i / 2) * 56;
+  *y = MED_TOP + (i / 2) * 56;
+}
+#define MED_ICON_DX 26      // the picture's centre from the cell's left edge
+#define MED_TEXT_DX 48      // where the label's lane starts
+// One medal's picture, about 32 px, centred on (cx, cy). Earned: in colour.
+// Not yet: the same shape in UI_INK_SOFT (4.8:1 on the track), so the case
+// shows what is still to win. Primitives and the existing 16 px icon maps.
+void drawMedalIcon(int i, int cx, int cy, bool col) {
+  uint16_t sil = UI_INK_SOFT;
+  switch (i) {
+    case 0: case 1: case 2: {       // Lv.10 / 25 / 50: a gold star, 1..3 points lit
+      uint16_t f = col ? UI_BAR_WARN : sil;
+      for (int k = 0; k < 5; k++) {      // each point: its tip and the two inner corners beside it
+        float t = (-90 + k * 72) * 0.01745329f, l = t - 0.6283185f, r = t + 0.6283185f;
+        gfx->fillTriangle(cx + (int)lroundf(cosf(t) * 17), cy + 1 + (int)lroundf(sinf(t) * 17),
+                          cx + (int)lroundf(cosf(l) * 8), cy + 1 + (int)lroundf(sinf(l) * 8),
+                          cx + (int)lroundf(cosf(r) * 8), cy + 1 + (int)lroundf(sinf(r) * 8), f);
+      }
+      gfx->fillCircle(cx, cy + 1, 8, f);
+      for (int k = 0; k <= i; k++)  // pips: one, two, three -- the 10 / 25 / 50
+        gfx->fillCircle(cx - 4 * i + 8 * k, cy + 1, 2, col ? UI_INK : UI_TRACK);
+      break;
+    }
+    case 3:                         // BERRY: the blue food (SPR_ICON_BERRY_B), 2x
+      if (col) drawMap(SPR_ICON_BERRY_B, 16, cx - 16, cy - 16, 2, false);
+      else drawMapTint(SPR_ICON_BERRY_B, 16, cx - 16, cy - 16, 2, sil);
+      break;
+    case 4:                         // 7 STREAK: the streak flame the card uses, larger
+      gfx->fillTriangle(cx, cy - 15, cx - 12, cy + 14, cx + 12, cy + 14, col ? UI_BAR_BAD : sil);
+      if (col) gfx->fillTriangle(cx, cy - 3, cx - 7, cy + 14, cx + 7, cy + 14, UI_BAR_WARN);
+      break;
+    case 5: {                       // BOND: a heart
+      uint16_t f = col ? UI_CARE_JOY : sil;
+      gfx->fillCircle(cx - 7, cy - 5, 8, f);
+      gfx->fillCircle(cx + 7, cy - 5, 8, f);
+      gfx->fillTriangle(cx - 15, cy - 2, cx + 15, cy - 2, cx, cy + 15, f);
+      break;
+    }
+    case 6: {                       // TOP FORM: a crown
+      uint16_t f = col ? UI_BAR_WARN : sil;
+      gfx->fillRect(cx - 14, cy + 2, 29, 10, f);
+      gfx->fillTriangle(cx - 14, cy + 3, cx - 14, cy - 12, cx - 4, cy + 3, f);
+      gfx->fillTriangle(cx - 7, cy + 3, cx, cy - 14, cx + 7, cy + 3, f);
+      gfx->fillTriangle(cx + 14, cy + 3, cx + 14, cy - 12, cx + 4, cy + 3, f);
+      if (col) { gfx->drawRect(cx - 14, cy + 2, 29, 10, UI_INK); gfx->fillCircle(cx, cy + 7, 2, UI_BAR_BAD); }
+      break;
+    }
+    default:                        // IN SHAPE: the dumbbell, 2x
+      if (col) drawMap(SPR_ICON_TRAIN, 16, cx - 16, cy - 16, 2, false);
+      else drawMapTint(SPR_ICON_TRAIN, 16, cx - 16, cy - 16, 2, sil);
+      break;
+  }
 }
 static void renderPlayerMedals() {
-  int got = 0;
-  for (int i = 0; i < MED_COUNT; i++)
-    if (pet.hasMedal(1 << i)) got++;
-  char head[24];
-  snprintf(head, sizeof(head), T(S_MEDALS_FMT), got, MED_COUNT);
-  gfx->setTextColor(UI_INK);
-  gfx->setTextSize(3);
-  gfx->setCursor(CX - strlen(head) * 9, 44);
-  gfx->print(head);
+  // v13f: no "MEDALS n/8" title up here (v13p: the ME strip says ME n/8)
 
   // Two columns inside the lane between the side tabs (x 100..366): the old
-  // 180 px cells ran under the PARTY tab. One line each, the medal's name
-  // (10 characters at most, 118 of 130 px).
+  // 180 px cells ran under the PARTY tab.
+  //
+  // v13d (D5): a badge case, the way FireRed's trainer card shows badges --
+  // every medal has a picture, in colour on a green cell once earned and a
+  // grey silhouette on the track until then, so a child sees which they have
+  // without reading. v13e: the word is the medal's ONE name (medalName, as the
+  // banner says it), condensed by printFit where the lane beside the picture
+  // is too narrow -- the case had its own short labels, a second name.
   for (int i = 0; i < MED_COUNT; i++) {
     int x, y, w, h; uiMedalCellRect(i, &x, &y, &w, &h);
     bool g = pet.hasMedal(1 << i);
     gfx->fillRoundRect(x, y, w, h, 10, g ? UI_BAR_OK : UI_TRACK);
     gfx->drawRoundRect(x, y, w, h, 10, UI_INK);
+    drawMedalIcon(i, x + MED_ICON_DX, y + h / 2, g);
+    const char *lb = medalName(i);
+    int tx = x + MED_TEXT_DX, room = x + w - 8 - tx;
+    int n = (int)strlen(lb), step = fitStep(n, room);
     gfx->setTextColor(UI_INK);
-    gfx->setTextSize(2);
-    gfx->setCursor(x + (w - (int)strlen(medalName(i)) * 12) / 2, y + (h - 16) / 2);
-    gfx->print(medalName(i));
+    printFit(lb, tx + (room - fitInk(n, step)) / 2, y + (h - 16) / 2, step);
   }
-  char tot[28];
-  snprintf(tot, sizeof(tot), T(S_MEDALS_TOTAL_FMT), pet.totalMedals);
-  gfx->setTextColor(UI_INK_SOFT);
-  gfx->setTextSize(2);
-  gfx->setCursor(CX - (int)strlen(tot) * 6, 340);
-  gfx->print(tot);
+  // v13q: one total. The page showed "n/8" in the strip and "N earned in
+  // all" (a lifetime count across every creature) under the case: two numbers
+  // for one picture. The case and its n/8 are what a child can see and check.
+  // totalMedals is still kept (and printed on STATS).
 }
 
 // ---------- the character picker (tap the avatar on the player card) ----------
@@ -7421,6 +9659,9 @@ void renderPlayer() {
   gfx->fillCircle(CX, CY, 231, UI_BG_DAY);
   if (playerPage < GYM_REGIONS) renderPlayerBadges();
   else renderPlayerMedals();
+  // NAVSYS 1 = A (v13k): ME pages with the box's side tabs, n/N -- the rim
+  // drag (the only way before, and nobody found it) stays as a hidden extra.
+  uiDrawRimPageTabs();
 
   gfx->setTextColor(UI_INK_SOFT);
   gfx->setTextSize(2);
@@ -7438,14 +9679,28 @@ void renderPlayer() {
 #define SPD_LIFE_MIN 380
 #define SPD_R 46             // target radius
 
+// Does a target at (x, y) -- its whole tap disc, SPD_R + 14 -- reach the
+// DONE pill's hit rect? spdSpawn() keeps every target clear of it.
+bool spdTargetOnDone(int x, int y) {
+  int rx, ry, rw, rh; uiDoneChipRect(&rx, &ry, &rw, &rh);
+  int r = SPD_R + 14;
+  int nx = x < rx ? rx : x > rx + rw ? rx + rw : x;
+  int ny = y < ry ? ry : y > ry + rh ? ry + rh : y;
+  return (x - nx) * (x - nx) + (y - ny) * (y - ny) <= r * r;
+}
 void spdSpawn() {
   // Keep the whole target inside the bezel: pick an angle and a radius that
   // leave SPD_R of margin, rather than a square that clips at the corners.
-  int ang = random(360);
-  int rad = random(150);
-  float a = ang * 3.14159f / 180.0f;
-  spdX = CX + (int)(cosf(a) * rad);
-  spdY = CY + (int)(sinf(a) * rad);
+  // v13d: and clear of the DONE pill at 6 o'clock -- a target on top of it
+  // hid the exit, and a tap a little off the target would have left the game
+  for (int tries = 0; tries < 32; tries++) {
+    int ang = random(360);
+    int rad = random(150);
+    float a = ang * 3.14159f / 180.0f;
+    spdX = CX + (int)(cosf(a) * rad);
+    spdY = CY + (int)(sinf(a) * rad);
+    if (!spdTargetOnDone(spdX, spdY)) break;
+  }
   spdBorn = millis();
 }
 
@@ -7550,6 +9805,7 @@ void renderSpeed() {
   gfx->setTextSize(2);
   gfx->setCursor(CX - strlen(b) * 6, 84);
   gfx->print(b);
+  if (uiGameHintOn(spdUntil, SPD_MS)) drawTapHint(spdX, spdY);
   uiDrawDoneChip();
   gfx->flush();
 }
@@ -7587,6 +9843,31 @@ void pickDefault(uint8_t cap) {
     if (pickExists(n)) { squadMask |= (1 << n); taken++; }
 }
 
+// The cell (v13k, 128 x 74): the name across the top with the CHOSEN tick at
+// its end, as a ticked list row; under it the creature on the left, the level
+// and the typing on the right. Nothing is drawn over the creature. A name too
+// long for its 102 px narrows (printFit), as the party ring's do.
+#define PICK_SPRITE_CX 26   // the creature's centre in the cell, ~44 px
+#define PICK_COL_X 52       // the right column: level and type dots (v13o)
+#define PICK_TICK_R 7
+// v13o: dot k's centre and radius for a cell at (x, y). The dots sit in the
+// right column under the level, left-aligned: 15 px across, 18 px apart.
+#define PICK_DOT_R TYPE_DOT_R
+void uiPickDotCenter(int x, int y, int k, int *cx, int *cy, int *r) {
+  *cx = x + PICK_COL_X + PICK_DOT_R + k * (2 * PICK_DOT_R + 4); *cy = y + 57; *r = PICK_DOT_R;
+}
+// The creature in cell i of the page now showing (-1: no such cell), so a test
+// can ask what the cell must show without redoing the paging.
+int16_t uiPickCellDex(int i) {
+  uint8_t seen = 0, drawn = 0;
+  for (uint8_t n = 0; n <= PARTY_SLOTS; n++) {
+    if (!pickExists(n)) continue;
+    if (seen++ < pickPage * PICK_PER_PAGE) continue;
+    if (drawn >= PICK_PER_PAGE) break;
+    if (drawn++ == i) return n == 0 ? pet.speciesId : party.slots[n - 1].dex;
+  }
+  return -1;
+}
 static void drawPickCell(uint8_t n, int x, int y, uint8_t capLvl) {
   bool on = (squadMask & (1 << n)) != 0;
   int16_t dex; uint16_t lvl; const char *nm; bool shiny;
@@ -7600,59 +9881,47 @@ static void drawPickCell(uint8_t n, int x, int y, uint8_t capLvl) {
   }
   if (capLvl && lvl > capLvl) lvl = capLvl;   // show the level it will FIGHT at
   gfx->fillRoundRect(x, y, PICK_CELL_W, PICK_CELL_H, 10, on ? UI_BG_DAY : UI_TRACK);
-  gfx->drawRoundRect(x, y, PICK_CELL_W, PICK_CELL_H, 10, on ? UI_INK : 0x8410);
-  // Name across the top at size 2; under it the creature at ~40 px, the level,
-  // and the typing in text (with its colour as a dot) -- colour alone is not a
-  // cue everyone can read.
-  uint16_t ink = on ? UI_INK : 0x8410;
+  gfx->drawRoundRect(x, y, PICK_CELL_W, PICK_CELL_H, 10, on ? UI_INK : UI_DISABLED_TEXT);
+  uint16_t ink = on ? UI_INK : UI_DISABLED_TEXT;
   gfx->setTextColor(ink);
-  gfx->setTextSize(2);
   char nb[12];
   snprintf(nb, sizeof(nb), "%.11s", nm);
-  gfx->setCursor(x + 8, y + 6);
-  gfx->print(nb);
-  const uint8_t *th = thumbs.get(dex);
-  if (th) drawThumbFit(th, x + 27, y + 48, 44, 46, !on);
-  if (shiny) {   // a small gold star at the creature's shoulder, not a 7 px "*"
-    drawShinyMark(x + 46, y + 30, 4);
+  {
+    int tcx, tcy; uiPickTickCenter(x, y, &tcx, &tcy);
+    printFit(nb, x + 6, y + 6, fitStep((int)strlen(nb), tcx - PICK_TICK_R - 3 - (x + 6)));
   }
+  const uint8_t *th = thumbs.get(dex);
+  if (th) drawThumbFit(th, x + PICK_SPRITE_CX, y + 48, 44, 46, !on);
+  if (shiny) drawShinyMark(x + 46, y + 30, 4);   // the creature's right shoulder
+  // the level, at the house size, in the right column
   char l[16];
   snprintf(l, sizeof(l), "Lv.%u", (unsigned)lvl);
   gfx->setTextColor(ink);
-  gfx->setCursor(x + 54, y + 28);
-  gfx->print(l);
-  // its typing is the whole reason you are on this screen
+  printFit(l, x + PICK_COL_X, y + 28, fitStep((int)strlen(l), PICK_CELL_W - PICK_COL_X - 6));
+  // v13o: its typing is the whole reason you are on this screen: one coloured
+  // dot per type under the level, no words (Pokemon Sleep's type chips, HGSS's
+  // party icons). Each dot is 15 px with a 2 px ink ring (11 px of colour), so Normal, Ice and
+  // Electric still read on the cell's fill.
   const DexEntry &d = DEX_TBL[dex];
-  // Everything on this row keeps 6 px from the card's right edge.
-  if (d.type2 == T_NONE) {
-    // one type: its whole name (ELECTRIC included, at step 1), underlined in
-    // the type's colour in place of the dot it no longer has room for
-    const char *tn = typeName(d.type1);
-    int n = (int)strlen(tn), room = PICK_CELL_W - 6 - 54;
-    int step = fitStep(n, room);
-    printFit(tn, x + 54, y + 52, step);
-    gfx->setTextColor(ink);
-    gfx->fillRect(x + 54, y + 69, fitInk(n, step), 3, typeColor(d.type1));
-  } else {           // two types: a small dot and three letters each
-    char a3[4], b3[4];
-    snprintf(a3, sizeof(a3), "%.3s", typeName(d.type1));
-    snprintf(b3, sizeof(b3), "%.3s", typeName(d.type2));
-    drawTypeDot(x + 56, y + 59, d.type1, 4);
-    gfx->setCursor(x + 62, y + 52);
-    gfx->print(a3);
-    drawTypeDot(x + 102, y + 59, d.type2, 4);
-    gfx->setCursor(x + 108, y + 52);
-    gfx->print(b3);
+  for (int k = 0; k < (d.type2 == T_NONE ? 1 : 2); k++) {
+    int dx, dy, dr; uiPickDotCenter(x, y, k, &dx, &dy, &dr);
+    drawTypeDot(dx, dy, k ? d.type2 : d.type1, dr);                // the one type dot (v13p)
   }
-  if (on) {   // chosen: a green disc with an ink tick, right of the level
-    int cx = x + PICK_CELL_W - 17, cy = y + 35;
-    gfx->fillCircle(cx, cy, 9, UI_BAR_OK);
-    gfx->drawCircle(cx, cy, 9, UI_INK);
+  if (on) {   // chosen: a green disc with an ink tick, at the name's end
+    int cx, cy; uiPickTickCenter(x, y, &cx, &cy);
+    gfx->fillCircle(cx, cy, PICK_TICK_R, UI_BAR_OK);
+    gfx->drawCircle(cx, cy, PICK_TICK_R, UI_INK);
     for (int k = 0; k < 2; k++) {
-      gfx->drawLine(cx - 5, cy + k, cx - 1, cy + 4 + k, UI_INK);
-      gfx->drawLine(cx - 1, cy + 4 + k, cx + 5, cy - 3 + k, UI_INK);
+      gfx->drawLine(cx - 4, cy - 1 + k, cx - 1, cy + 2 + k, UI_INK);
+      gfx->drawLine(cx - 1, cy + 2 + k, cx + 4, cy - 3 + k, UI_INK);
     }
   }
+}
+// The tick's centre in a cell at (x, y): the name line's right end.
+void uiPickTickCenter(int x, int y, int *cx, int *cy) { *cx = x + PICK_CELL_W - 4 - PICK_TICK_R; *cy = y + 13; }
+// Cell i's rect on the page (0..PICK_PER_PAGE-1): draw, tap and tests ask this.
+void uiPickCellRect(int i, int *x, int *y, int *w, int *h) {
+  *x = PICK_X(i); *y = PICK_Y(i); *w = PICK_CELL_W; *h = PICK_CELL_H;
 }
 
 void renderPick() {
@@ -7662,7 +9931,7 @@ void renderPick() {
   uint8_t top = 0;          // the level cap shown on each cell; 0 = uncapped
   char head[40];
   if (pickTrainer == PICK_LAN) {
-    snprintf(head, sizeof(head), "%s: %s", T(S_LAN),
+    snprintf(head, sizeof(head), "%s: %s", T(S_LINK_BTN),
              lanWantHost ? T(S_LAN_HOST) : T(S_LAN_JOIN));
   } else {
     const Trainer &t = PICK_TRAINERS[pickTrainer];
@@ -7693,16 +9962,20 @@ void renderPick() {
   gfx->fillRoundRect(PICK_GO_X, PICK_GO_Y, PICK_BTN_W, PICK_BTN_H, 12,
                      ok ? UI_BAR_OK : UI_TRACK);
   gfx->drawRoundRect(PICK_GO_X, PICK_GO_Y, PICK_BTN_W, PICK_BTN_H, 12, UI_INK);
-  gfx->setTextColor(ok ? UI_INK : 0x8410);
+  gfx->setTextColor(ok ? UI_INK : UI_DISABLED_TEXT);
   gfx->setTextSize(2);
   gfx->setCursor(PICK_GO_X + (PICK_BTN_W - (int)strlen(T(S_FIGHT)) * 12) / 2,
                  PICK_GO_Y + 14);
   gfx->print(T(S_FIGHT));
+  uiDrawRimPageTabs();   // v13k R1: the side tabs page the picker (no rim arc)
   uiChrome();
   gfx->flush();
 }
 
+// v13k: GO's rect, so a test can count the taps to a fight without restating it
+void uiPickGoRect(int *x, int *y, int *w, int *h) { *x = PICK_GO_X; *y = PICK_GO_Y; *w = PICK_BTN_W; *h = PICK_BTN_H; }
 void pickTap(int16_t x, int16_t y) {
+  if (int dir = uiPagerTabAt(x, y)) { uiPageBy(dir, true); return; }   // R1 tabs (wrap)
   if (y >= PICK_GO_Y && y <= PICK_GO_Y + PICK_BTN_H &&
       x >= PICK_GO_X && x <= PICK_GO_X + PICK_BTN_W) {
     uint8_t cap = squadCap(pickTrainer, pickHard);
@@ -7734,7 +10007,7 @@ void pickTap(int16_t x, int16_t y) {
     if (drawn >= PICK_PER_PAGE) break;
     int cx0 = PICK_X(drawn), cy0 = PICK_Y(drawn);
     drawn++;
-    if (x < cx0 || x > cx0 + PICK_CELL_W || y < cy0 || y > cy0 + PICK_CELL_H) continue;
+    if (x < cx0 || x >= cx0 + PICK_CELL_W || y < cy0 || y >= cy0 + PICK_CELL_H) continue;
     squadMask ^= (1 << n);
     uiOk();
     return;
@@ -7745,13 +10018,74 @@ void pickTap(int16_t x, int16_t y) {
 // Pairing on a touch-only screen: one device hosts, the other joins, and the
 // protocol does the rest. There is no MAC entry because there is no keyboard
 // worth typing one on.
+// The end of a link fight (v13d) wears the win screen's layout: the title
+// in the win screen's place and colour (renderWin), the rival named under it,
+// a prize picture, then AGAIN. It was ink text and a button, the same moment
+// told with none of the reward.
+#define LAN_AGAIN_X 120
+#define LAN_AGAIN_W 226
+#define LAN_AGAIN_H 56
+#define LAN_AGAIN_Y 290    // under the trophy; clear of BACK's hit rect (y 372)
+void uiLanAgainRect(int *x, int *y, int *w, int *h) {
+  *x = LAN_AGAIN_X; *y = LAN_AGAIN_Y; *w = LAN_AGAIN_W; *h = LAN_AGAIN_H;
+}
+// A gold cup from primitives, centred on (cx, cy), about 3x a badge's 32 px.
+void drawTrophy(int cx, int cy) {
+  const uint16_t GOLD = UI_BAR_WARN, DEEP = UI_TEXT_WARN;
+  gfx->fillCircle(cx - 34, cy - 16, 15, UI_INK);                 // handles
+  gfx->fillCircle(cx + 34, cy - 16, 15, UI_INK);
+  gfx->fillCircle(cx - 34, cy - 16, 12, GOLD);
+  gfx->fillCircle(cx + 34, cy - 16, 12, GOLD);
+  gfx->fillCircle(cx - 34, cy - 16, 6, UI_BG_DAY);
+  gfx->fillCircle(cx + 34, cy - 16, 6, UI_BG_DAY);
+  gfx->fillRoundRect(cx - 32, cy - 42, 64, 60, 22, UI_INK);      // bowl
+  gfx->fillRoundRect(cx - 29, cy - 39, 58, 54, 20, GOLD);
+  gfx->fillRect(cx - 29, cy - 39, 58, 14, GOLD);
+  gfx->drawFastHLine(cx - 32, cy - 42, 64, UI_INK);
+  gfx->fillRect(cx - 18, cy - 33, 6, 34, UI_WHITE);             // shine
+  gfx->fillRect(cx - 8, cy + 16, 16, 16, UI_INK);                // stem
+  gfx->fillRect(cx - 5, cy + 16, 10, 14, DEEP);
+  gfx->fillRoundRect(cx - 28, cy + 30, 56, 16, 4, UI_INK);       // base
+  gfx->fillRoundRect(cx - 25, cy + 33, 50, 10, 3, GOLD);
+}
+
 void renderLan() {
   gfx->fillScreen(RGB565_BLACK);
   gfx->fillCircle(CX, CY, 231, UI_BG_DAY);
+  if (lan.state == LINK_DONE) {
+    gfx->setTextColor(lan.youWon ? UI_TEXT_WARN : UI_INK);
+    const char *ttl = T(lan.youWon ? S_BTL_WIN : S_BTL_LOSE);
+    gfx->setTextSize(3);
+    gfx->setCursor(CX - (int)strlen(ttl) * 9, 54);
+    gfx->print(ttl);
+    if (lan.peerName[0]) {
+      char l[40];
+      if (lan.youWon) snprintf(l, sizeof(l), T(S_BTL_BEAT), lan.peerName);
+      else snprintf(l, sizeof(l), "%s", lan.peerName);
+      gfx->setTextColor(UI_INK);
+      gfx->setTextSize(2);
+      gfx->setCursor(CX - (int)strlen(l) * 6, 96);
+      gfx->print(l);
+    }
+    if (lan.youWon) drawTrophy(CX, 190);
+    // Both squads are still in hand on both devices, so going again costs one
+    // packet -- there is nothing to re-exchange.
+    gfx->fillRoundRect(LAN_AGAIN_X, LAN_AGAIN_Y, LAN_AGAIN_W, LAN_AGAIN_H, 12, UI_BAR_OK);
+    gfx->drawRoundRect(LAN_AGAIN_X, LAN_AGAIN_Y, LAN_AGAIN_W, LAN_AGAIN_H, 12, UI_INK);
+    gfx->drawRoundRect(LAN_AGAIN_X + 1, LAN_AGAIN_Y + 1, LAN_AGAIN_W - 2, LAN_AGAIN_H - 2, 11, UI_INK);
+    gfx->setTextColor(UI_INK);
+    gfx->setTextSize(2);
+    gfx->setCursor(CX - strlen(T(S_LAN_REMATCH)) * 6, LAN_AGAIN_Y + 20);
+    gfx->print(T(S_LAN_REMATCH));
+    uiChrome();
+    gfx->flush();
+    return;
+  }
+  // v13k: the page the LINK cell grew into is titled LINK, as the cell was
   gfx->setTextColor(UI_INK);
   gfx->setTextSize(2);
-  gfx->setCursor(CX - strlen(T(S_LAN)) * 6, 44);
-  gfx->print(T(S_LAN));
+  gfx->setCursor(CX - strlen(T(S_LINK_BTN)) * 6, 44);
+  gfx->print(T(S_LINK_BTN));
 
   const char *msg = T(S_LAN_PICK);
   switch (lan.state) {
@@ -7768,20 +10102,17 @@ void renderLan() {
   bool bad = lan.state == LINK_REFUSED || lan.state == LINK_LOST;
   uint8_t msz = (lan.state == LINK_DONE && lan.youWon) ? 3 : 2;
   gfx->setTextColor(bad ? UI_TEXT_BAD : UI_INK);
-  printWrapC(msg, CX, 72, msz, 320, 1, 26);
+  // v13k: no "host or join" line -- the two cells say it. A refusal or a lost
+  // link still says what happened, over the same two cells.
+  if (lan.state != LINK_OFF) printWrapC(msg, CX, 72, msz, 320, 1, 26);
 
   if (lan.state == LINK_OFF || lan.state == LINK_REFUSED ||
       lan.state == LINK_LOST) {
-    const char *lab[2] = { T(S_LAN_HOST), T(S_LAN_JOIN) };
-    for (int i = 0; i < 2; i++) {
-      int y = 120 + i * 70;
-      gfx->fillRoundRect(90, y, 286, 56, 12, UI_BG_DAY);
-      gfx->drawRoundRect(90, y, 286, 56, 12, UI_INK);
-      gfx->setTextColor(UI_INK);
-      gfx->setTextSize(2);
-      gfx->setCursor(CX - (int)strlen(lab[i]) * 6, y + 20);
-      gfx->print(lab[i]);
-    }
+    // v13k (proxy fix 1, R3): HOST and JOIN are the GYM / LINK cells' twins --
+    // two equal filled buttons at the same place. HOST keeps LINK's blue and
+    // its icon (you are the link); JOIN is PARTY's green with a ball.
+    drawChoiceCell(0, BTLM_FILL[3], 1, T(S_LAN_HOST));
+    drawChoiceCell(1, BTLM_FILL[2], 2, T(S_LAN_JOIN));
   } else if (lan.state == LINK_READY) {
     char l[40];
     if (lan.peerName[0]) {
@@ -7818,21 +10149,6 @@ void renderLan() {
     gfx->setTextColor(UI_INK);
     gfx->setCursor(CX - strlen(T(S_FIGHT)) * 6, 240);
     gfx->print(T(S_FIGHT));
-  } else if (lan.state == LINK_DONE) {
-    // Both squads are still in hand on both devices, so going again costs one
-    // packet -- there is nothing to re-exchange.
-    if (lan.peerName[0]) {
-      gfx->setTextColor(UI_INK);
-      gfx->setTextSize(2);
-      gfx->setCursor(CX - (int)strlen(lan.peerName) * 6, 140);
-      gfx->print(lan.peerName);
-    }
-    gfx->fillRoundRect(120, 220, 226, 56, 12, UI_BG_DAY);
-    gfx->drawRoundRect(120, 220, 226, 56, 12, UI_INK);
-    gfx->setTextColor(UI_INK);
-    gfx->setTextSize(2);
-    gfx->setCursor(CX - strlen(T(S_LAN_REMATCH)) * 6, 240);
-    gfx->print(T(S_LAN_REMATCH));
   }
   gfx->setTextColor(UI_INK_SOFT);
   gfx->setTextSize(2);
@@ -7876,8 +10192,7 @@ void lanTap(int16_t x, int16_t y) {
   if (lan.state == LINK_OFF || lan.state == LINK_REFUSED ||
       lan.state == LINK_LOST) {
     for (int i = 0; i < 2; i++) {
-      int by = 120 + i * 70;
-      if (x < 90 || x > 376 || y < by || y > by + 56) continue;
+      if (choiceCellAt(x, y) != i) continue;   // v13k: the two cells
       uiOk();
       lanWantHost = (i == 0);
       lanOpen = false;
@@ -7897,7 +10212,8 @@ void lanTap(int16_t x, int16_t y) {
       return;
     }
   } else if (lan.state == LINK_DONE) {
-    if (x >= 120 && x <= 346 && y >= 220 && y <= 276) {
+    if (x >= LAN_AGAIN_X && x <= LAN_AGAIN_X + LAN_AGAIN_W &&
+        y >= LAN_AGAIN_Y && y <= LAN_AGAIN_Y + LAN_AGAIN_H) {
       uiOk();
       lan.sendRematch();      // both sides go back to READY and tap FIGHT
       return;
@@ -7907,6 +10223,150 @@ void lanTap(int16_t x, int16_t y) {
 }
 
 // ---------- gym list ----------
+// Where row i's badge sits (its centre), and where the name starts after it.
+#define GYM_BADGE_DX 22       // badge centre from the row's left edge (32 px art)
+#define GYM_NAME_DX 44       // the badge's right edge (38) + 6
+#define GYM_LV_PAD 10        // the level's right margin: SOPHOCLES on the bottom row needs it
+void uiGymBadgeCenter(int i, int *cx, int *cy) {
+  int rx, ry, rw, rh; gymRowRect(i, &rx, &ry, &rw, &rh);
+  *cx = rx + GYM_BADGE_DX; *cy = ry + rh / 2;
+}
+// The span row i's name and level text occupy, for a test to hold apart.
+void uiGymRowText(int i, uint8_t idx, int *nameX1, int *lvX0) {
+  int rx, ry, rw, rh; gymRowRect(i, &rx, &ry, &rw, &rh);
+  const Trainer &t = TRAINERS[idx];
+  uint8_t top = 0;
+  for (int k = 0; k < t.count; k++) if (t.team[k].level > top) top = t.team[k].level;
+  char lv[16]; snprintf(lv, sizeof(lv), "Lv.%u x%u", top, t.count);
+  *nameX1 = rx + GYM_NAME_DX + (int)strlen(t.name) * 12 - 2;
+  *lvX0 = rx + rw - GYM_LV_PAD - (int)strlen(lv) * 12;
+}
+
+// A leader's badge at 1x, centred on (cx, cy): the art the win screen and the
+// player card show, in colour when `colour`, else in grey, faded toward `bg`
+// so an unearned badge reads as a slot to fill rather than a prize. Leaders
+// past the eight gyms (the Elite 4) and regions with no art get a disc in
+// the leader's type colour instead -- never another region's badge.
+void drawGymBadge(uint8_t region, uint8_t i, int cx, int cy, bool colour, uint16_t bg) {
+  const BadgeArt *a = badgeArtFor(region, i);
+  if (!a) {
+    uint16_t c = i < TRAINER_COUNT ? typeColor(TRAINER_SETS[region % GYM_REGIONS].list[i].type) : UI_TRACK;
+    if (!colour) c = badgeGrey(c, bg);
+    gfx->fillCircle(cx, cy, 13, c);
+    gfx->drawCircle(cx, cy, 13, colour ? UI_INK : BADGE_EDGE_GREY);
+    return;
+  }
+  for (int r = 0; r < BADGE_PX; r++)
+    for (int c = 0; c < BADGE_PX; c++) {
+      uint8_t v = a->idx[r * BADGE_PX + c];
+      if (v == 0xFF) continue;
+      uint16_t px = a->pal[v];
+      // v13e: an unbeaten badge keeps a 1 px edge in BADGE_EDGE_GREY. Faded
+      // grey alone measured 1.78:1 (KOGA) to 2.62:1 against the cream row, so
+      // the shape of what is missing was barely there; the edge is >= 3:1.
+      uint16_t out = colour ? px : badgeGrey(px, bg);
+      if (!colour && badgeEdge(a->idx, r, c)) out = BADGE_EDGE_GREY;
+      gfx->fillRect(cx - BADGE_PX / 2 + c, cy - BADGE_PX / 2 + r, 1, 1, out);
+    }
+}
+// A badge pixel on the art's silhouette edge: any of its 8 neighbours is
+// transparent or off the art (8, not 4, so a diagonal step of the outline
+// leaves no faded pixel showing through).
+bool badgeEdge(const uint8_t *idx, int r, int c) {
+  for (int k = 0; k < 9; k++) {
+    int rr = r + k / 3 - 1, cc = c + k % 3 - 1;
+    if (rr == r && cc == c) continue;
+    if (rr < 0 || cc < 0 || rr >= BADGE_PX || cc >= BADGE_PX || idx[rr * BADGE_PX + cc] == 0xFF) return true;
+  }
+  return false;
+}
+// A colour's luminance as grey, a third of the way toward the plate.
+// (Its edge is BADGE_EDGE_GREY: see drawGymBadge.)
+uint16_t badgeGrey(uint16_t c, uint16_t bg) {
+  int r = (c >> 11) * 255 / 31, g = ((c >> 5) & 63) * 255 / 63, b = (c & 31) * 255 / 31;
+  int l = (r * 30 + g * 59 + b * 11) / 100;
+  uint16_t grey = C565(l, l, l);
+  return lerp565(grey, bg, 1, 3);
+}
+
+// The two equal cells of a path choice (R3): 0 left, 1 right. The gym tile's
+// GYM / LINK, and the LINK page's HOST / JOIN, at the same place.
+void choiceCellRect(int i, int *x, int *y, int *w, int *h) {
+  *w = CHOICE_W; *h = CHOICE_H; *y = CHOICE_Y;
+  *x = i ? CX + CHOICE_GAP / 2 : CX - CHOICE_GAP / 2 - CHOICE_W;
+}
+// Which cell a tap is on, or -1. The hit rect is the drawn cell grown 6 px each
+// way (still 4 px apart at the gap, and well inside r 229 at the corners).
+int choiceCellAt(int16_t x, int16_t y) {
+  for (int i = 0; i < 2; i++) {
+    int cx, cy, cw, ch; choiceCellRect(i, &cx, &cy, &cw, &ch);
+    // 6 px of slack on the three outer sides; none on the inner side, so the
+    // 10 px gap between the two cells answers neither
+    if (x >= cx - (i ? 0 : 6) && x < cx + cw + (i ? 6 : 0) && y >= cy - 6 && y < cy + ch + 6) return i;
+  }
+  return -1;
+}
+// GYM (the leaders' yellow, BAG's fill) and LINK (RUN's blue): two of the
+// battle menu's four action colours, ink on each >= 4.5:1 (btlmenu_test).
+uint16_t choiceFill(int which) { return which ? BTLM_FILL[3] : BTLM_FILL[1]; }
+// The link icon: two rounded plugs and the cord between them, 28 px wide.
+void drawLinkIcon(int cx, int cy) {
+  for (int s = -1; s <= 1; s += 2) {
+    int bx = cx + s * 8 - 6;
+    gfx->fillRoundRect(bx, cy - 9, 12, 18, 4, UI_WHITE);
+    gfx->drawRoundRect(bx, cy - 9, 12, 18, 4, UI_INK);
+    gfx->drawRoundRect(bx + 1, cy - 8, 10, 16, 3, UI_INK);
+  }
+  gfx->fillRect(cx - 3, cy - 1, 7, 3, UI_INK);
+}
+// One cell: fill, 2 px ink rim, a 28 px icon over a bold size-2 word -- the
+// battle menu's cell, so a child meets the same button everywhere.
+void drawChoiceCell(int i, uint16_t fill, int icon, const char *word) { drawChoiceCellN(i, fill, icon, word, nullptr); }
+// v13p3: the GYM button carries the badge count beside its badge ("0/56"), now
+// the bar's n/N is only ever a page. The badge and the number sit side by side
+// on the icon row, centred together; the word stays under them.
+const char *gymChoiceCount() {
+  static char b[12];
+  snprintf(b, sizeof b, "%u/%u", (unsigned)pet.badgeCount(gymHard), (unsigned)(GYM_REGIONS * TRAINER_GYMS));
+  return b;
+}
+void drawChoiceCellN(int i, uint16_t fill, int icon, const char *word, const char *count) {
+  int x, y, w, h; choiceCellRect(i, &x, &y, &w, &h);
+  gfx->fillRoundRect(x, y, w, h, 16, fill);
+  gfx->drawRoundRect(x, y, w, h, 16, UI_INK);
+  gfx->drawRoundRect(x + 1, y + 1, w - 2, h - 2, 15, UI_INK);
+  const int stack = BTLM_ICON + 8 + 14, top = y + (h - stack) / 2, icy = top + BTLM_ICON / 2;
+  int icx = x + w / 2;
+  if (count) {                     // [badge] 0/56: 28 px icon, 8 px gap, the number
+    int cw = (int)strlen(count) * 12 - 1, rw = BTLM_ICON + 8 + cw;
+    icx = x + (w - rw) / 2 + BTLM_ICON / 2;
+    gfx->setTextColor(UI_INK);
+    btlPrintBold(icx + BTLM_ICON / 2 + 8, icy - 7, 2, count);
+  }
+  if (icon == 0) drawGymBadge(0, 0, icx, icy, true, fill);   // the first badge, in colour
+  else if (icon == 1) drawLinkIcon(icx, icy);
+  else drawItemIcon(IT_POKEBALL, icx, icy);
+  int tw = (int)strlen(word) * 12 - 1;
+  gfx->setTextColor(UI_INK);
+  btlPrintBold(x + (w - tw) / 2, top + BTLM_ICON + 8, 2, word);
+}
+// The gym tile's own screen (SCR_GYMPICK): GYM and LINK, nothing else. The
+// strip says GYMS; the badge count is on the GYM button itself (v13p3: it was
+// "GYMS n/56" in the strip, where n/N now only ever means the page).
+void renderGymChoice() {
+  gfx->fillScreen(RGB565_BLACK);
+  gfx->fillCircle(CX, CY, 231, UI_BG_DAY);
+  drawChoiceCellN(0, choiceFill(0), 0, T(S_GYM_BTN), gymChoiceCount());
+  drawChoiceCell(1, choiceFill(1), 1, T(S_LINK_BTN));
+  uiChrome();
+  gfx->flush();
+}
+
+uint8_t gymNextPage() {
+  for (uint8_t i = 0; i < TRAINER_COUNT; i++)
+    if (!pet.hasBadge(gymRegion, i, gymHard)) return (uint8_t)(i / GYM_ROWS);
+  return 0;
+}
 void renderGyms() {
   gfx->fillScreen(RGB565_BLACK);
   gfx->fillCircle(CX, CY, 231, UI_BG_DAY);
@@ -7941,19 +10401,23 @@ void renderGyms() {
     gymRowRect(i, &rx, &y, &rw, &rh);
     bool done = pet.hasBadge(gymRegion, idx, gymHard);
     bool open_ = gymUnlocked(idx, gymHard);
-    gfx->fillRoundRect(rx, y, rw, rh, 10, done ? UI_TRACK : UI_BG_DAY);
+    // v13d (D5): one line, [badge] NAME ...... Lv.43 x4. The badge is the
+    // leader's own (the win screen's art), grey until beaten and in colour
+    // once it is, and a beaten row is a green cell -- what the ladder is
+    // FOR, readable without reading. A locked row is INK_SOFT plus a
+    // padlock on its badge's corner; the old tick disc is gone (green says it).
+    gfx->fillRoundRect(rx, y, rw, rh, 10, done ? UI_BAR_OK : UI_BG_DAY);
     gfx->drawRoundRect(rx, y, rw, rh, 10, open_ ? UI_INK : UI_INK_SOFT);
-    // One line at size 2: [lock] NAME ......... Lv.43 x4. A locked row is
-    // INK_SOFT plus a padlock (it was UI_TRACK text, 1.3:1); the town name and
-    // the word LOCKED were 7 px and are gone -- the padlock says it.
     uint16_t ink = open_ ? UI_INK : UI_INK_SOFT;
-    int nx = rx + 14;
+    int bcx, bcy; uiGymBadgeCenter(i, &bcx, &bcy);
+    drawGymBadge(gymRegion, idx, bcx, bcy, done, done ? UI_BAR_OK : UI_BG_DAY);
+    int nx = rx + GYM_NAME_DX;
     if (!open_) {
-      int lx = rx + 14, ly = y + 12;
+      int lx = bcx + 4, ly = bcy;          // the padlock, on the badge's corner
+      gfx->fillRoundRect(lx - 2, ly - 2, 18, 24, 4, UI_BG_DAY);
       gfx->drawRoundRect(lx + 2, ly, 10, 12, 4, ink);
       gfx->drawRoundRect(lx + 3, ly + 1, 8, 10, 3, ink);
       gfx->fillRoundRect(lx, ly + 8, 14, 12, 2, ink);
-      nx = rx + 36;
     }
     gfx->setTextColor(ink);
     gfx->setTextSize(2);
@@ -7965,20 +10429,18 @@ void renderGyms() {
       if (t.team[k].level > top) top = t.team[k].level;
     char lv[16];
     snprintf(lv, sizeof(lv), "Lv.%u x%u", top, t.count);
-    int lvx = rx + rw - 14 - (int)strlen(lv) * 12;
+    int lvx = rx + rw - GYM_LV_PAD - (int)strlen(lv) * 12;
     gfx->setTextColor(ink);
     gfx->setCursor(lvx, y + 14);
     gfx->print(lv);
-    if (done) {   // beaten: a green disc with an ink tick before the level
-      int cx = lvx - 16, cy = y + rh / 2;
-      gfx->fillCircle(cx, cy, 8, UI_BAR_OK);
-      gfx->drawCircle(cx, cy, 8, UI_INK);
-      gfx->drawLine(cx - 4, cy, cx - 1, cy + 3, UI_INK);
-      gfx->drawLine(cx - 1, cy + 3, cx + 4, cy - 3, UI_INK);
-    }
   }
   // The ladder's own LAN button went in v11: it sat where the BACK pill now
   // is, and the region chooser one level up already has LAN BATTLE.
+  // v13k (NAVSYS 4c): the region chooser list is gone -- GYM opens straight
+  // on this ladder, and the R1 side tabs step its region (n/7, wrapping).
+  // The rows still page on the rim (8 leaders, 5 rows): that arc is a list's
+  // scroll, not a second way to change region.
+  uiDrawRimPageTabs();   // v13p: arrows; the strip says GYMS n/7
   uiChrome();
   gfx->flush();
 }
@@ -8001,6 +10463,7 @@ void renderGyms() {
 // neighbour is irreversible.
 #define EGGREG_PAD 16
 #define EGGREG_GUARD 14
+int uiEggRegionBottom() { return EGGREG_Y + EGGREG_H; }   // the nav strip starts under it
 
 static void drawEggRegion() {
   char l[24];
@@ -8026,23 +10489,21 @@ static void drawEggRegion() {
 // Geometry for layout_test, asked of the sketch rather than restated there.
 int pmdIdleTopRow(const PmdMon &m);
 uint8_t pmdScaleFor(const PmdMon &m, uint8_t actId, int groundY, uint8_t maxS, int minTop);
-void uiFeedMenuRect(int *x, int *y, int *w, int *h) {
-  *x = FEED_MENU_X; *y = FEED_MENU_Y; *w = FEED_MENU_W; *h = FEED_MENU_H;
-}
+// Which food tile i is while the choice is open, and the map it draws: the
+// care row's own tile i (buttons[]), so a test can tap it without a copy.
+const char *const *uiFeedIcon(int i) { return (i >= 0 && i < BTN_COUNT) ? FEED_ICONS[i] : nullptr; }
 
-void uiEvolveButtonRect(int *x, int *y, int *w, int *h) {
-  *x = EVO_BTN_X; *y = EVO_BTN_Y; *w = EVO_BTN_W; *h = EVO_BTN_H;
-}
 void uiCelebrationBand(int *top, int *bot) { *top = CELEB_Y; *bot = CELEB_Y + CELEB_H; }
 int uiPetGround() { return PET_GROUND; }
+int uiPetTopMin() { return PET_TOP_MIN; }
 int uiTileDotY() { return TILE_DOT_Y; }
 // Where your own battle sprite's top row lands, and the bottom of the foe's
 // plate it must stay under. -1 when no sprite is loaded.
 int btlYouSpriteTop(int *foePlateBottom) {
   if (foePlateBottom) *foePlateBottom = BTL_FOE_PLATE_BOT;
   if (!btlPmd[0].loaded) return -1;
-  const int groundY = 168 + 78;   // btlSide(.., 76, 168, ..): sy + 78
-  uint8_t s = pmdScaleFor(btlPmd[0], PMD_IDLE, groundY, 4, BTL_FOE_PLATE_BOT + 4);
+  const int groundY = BTL_YOU_GY;
+  uint8_t s = btlScaleFor(btlPmd[0], PMD_IDLE, 0);
   const PmdAct &idle = btlPmd[0].acts[PMD_IDLE];
   int base = idle.base ? idle.base : idle.h;
   return groundY - (base - pmdIdleTopRow(btlPmd[0])) * s;
@@ -8077,9 +10538,8 @@ static int eggRegionTap(int16_t x, int16_t y) {
 // The region chooser used by the Pokedex and the gym ladder. Each row carries
 // its own progress, so the screen answers "where am I up to" as well as "where
 // do I want to go".
-#define RPICK_X NAV_CONTENT_X0                       // between the side tabs (v11)
-#define RPICK_W (NAV_CONTENT_X1 - NAV_CONTENT_X0)
-#define RPICK_H 62
+// (RPICK_X / RPICK_W / RPICK_H: defined with NAV_CONTENT_*, since WILD's
+// region cell uses them too, v13k)
 #define RPICK_Y(i) (96 + (i) * 70)
 // The page dots sit BETWEEN the last row and the LAN button, not over it.
 // They used to be at y=366, which is inside the LAN button (336..380) and on
@@ -8125,7 +10585,8 @@ uint8_t rpickModeNow() {
   switch (uiCurrentScreen()) {
     case SCR_REGION:  return RPICK_FOR_START;
     case SCR_DEXPICK: return RPICK_FOR_DEX;
-    case SCR_GYMPICK: return RPICK_FOR_GYMS;
+    // v13k: SCR_GYMPICK is the GYM / LINK choice now, not a region list; the
+    // ladder's own R1 tabs choose the gym region
     default: return 0xFF;
   }
 }
@@ -8142,6 +10603,24 @@ static bool rpickSwipe(int dir) {
   return true;
 }
 
+// One region cell: the name at size 3 and its count at size 2 on the right.
+// The Pokedex chooser's row, and since v13k the WILD screen's region (between
+// the R1 tabs) -- one function, so the two cannot drift.
+void drawRegionCell(int y, const char *nm, const char *sub, bool open) {
+  gfx->fillRoundRect(RPICK_X, y, RPICK_W, RPICK_H, 12, open ? UI_WHITE : UI_BG_DAY);
+  gfx->drawRoundRect(RPICK_X, y, RPICK_W, RPICK_H, 12, open ? UI_INK : UI_INK_SOFT);
+  gfx->setTextColor(open ? UI_INK : UI_INK_SOFT);
+  gfx->setTextSize(3);
+  gfx->setCursor(RPICK_X + 18, y + 12);
+  gfx->print(nm);
+  if (sub && sub[0]) {
+    gfx->setTextColor(UI_INK_SOFT);
+    gfx->setTextSize(2);
+    gfx->setCursor(RPICK_X + RPICK_W - 18 - (int)strlen(sub) * 12, y + 22);
+    gfx->print(sub);
+  }
+}
+
 static void renderRegionPick(uint8_t mode) {
   bool forGyms = (mode == RPICK_FOR_GYMS);
   uint8_t nreg = rpickRegions(mode);
@@ -8153,11 +10632,11 @@ static void renderRegionPick(uint8_t mode) {
   char ttl[40];
   if (mode == RPICK_FOR_START) snprintf(ttl, sizeof(ttl), "%s", T(S_CHOOSE_REGION));
   else if (forGyms) snprintf(ttl, sizeof(ttl), "%s", T(S_GYMS));
-  else snprintf(ttl, sizeof(ttl), T(S_POKEDEX_FMT), pet.registeredCount(), DEX_COUNT);
+  else snprintf(ttl, sizeof(ttl), "%s", T(S_TAB_DEX));   // M2: the count lives on the button
   gfx->setTextColor(UI_INK);
   gfx->setTextSize(2);
   gfx->setCursor(CX - (int)strlen(ttl) * 6, 48);
-  gfx->print(ttl);
+  if (!uiNavTitleOff()) gfx->print(ttl);   // the strip names it once, over the dots
 
   for (uint8_t row = 0; row < RPICK_PER_PAGE; row++) {
     uint8_t i = (uint8_t)(first + row);
@@ -8167,31 +10646,20 @@ static void renderRegionPick(uint8_t mode) {
     // reason rather than dropped from the list: hiding it would say "this
     // region does not exist" when what we mean is "download its pack".
     bool open = forGyms || regionAvailable(i);
-    gfx->fillRoundRect(RPICK_X, y, RPICK_W, RPICK_H, 12, open ? UI_WHITE : UI_BG_DAY);
-    gfx->drawRoundRect(RPICK_X, y, RPICK_W, RPICK_H, 12, open ? UI_INK : UI_INK_SOFT);
     const char *nm = forGyms ? TRAINER_SETS[i].region : REGIONS[i].name;
-    gfx->setTextColor(open ? UI_INK : UI_INK_SOFT);
-    gfx->setTextSize(3);
-    gfx->setCursor(RPICK_X + 18, y + 12);
-    gfx->print(nm);
-    // At first boot there is no subtitle: naming the starter here would give
-    // away the next screen, and the counts the other two modes show would all
-    // read zero on a new save anyway.
+    // v13d: first boot carries the same cell as the Pokedex chooser -- the
+    // region's count (0/151 on a new save says how big each world is). It
+    // still never names the starter: that would give away the next screen.
     char sub[28];
     sub[0] = 0;
     if (!open)
       snprintf(sub, sizeof(sub), "%s", T(S_NEED_PACK));
     else if (mode == RPICK_FOR_GYMS)
       snprintf(sub, sizeof(sub), T(S_BADGES_FMT), pet.badgeCountIn(i, gymHard));
-    else if (mode == RPICK_FOR_DEX)
+    else   // RPICK_FOR_DEX and RPICK_FOR_START: one cell for both choosers
       snprintf(sub, sizeof(sub), "%u/%u", (unsigned)regionDexRegistered(i),
                (unsigned)regionDexSize(i));
-    if (sub[0]) {
-      gfx->setTextColor(UI_INK_SOFT);
-      gfx->setTextSize(2);
-      gfx->setCursor(RPICK_X + RPICK_W - 18 - (int)strlen(sub) * 12, y + 22);
-      gfx->print(sub);
-    }
+    drawRegionCell(y, nm, sub, open);
   }
   if (forGyms) {
     gfx->fillRoundRect(LANBTN_X, LANBTN_Y, LANBTN_W, LANBTN_H, 11, UI_BG_DAY);
@@ -8201,17 +10669,21 @@ static void renderRegionPick(uint8_t mode) {
     gfx->setCursor(CX - strlen(T(S_LAN)) * 6, LANBTN_Y + 14);
     gfx->print(T(S_LAN));
   }
-  if (pages > 1) {                        // dots: which page of regions this is
-    int total = pages * 16 - 8;
-    for (uint8_t d = 0; d < pages; d++) {
-      int cx = CX - total / 2 + d * 16;
-      if (d == rpickPage) gfx->fillCircle(cx, RPICK_DOTS_Y, RPICK_DOT_R, UI_INK);
-      else gfx->drawCircle(cx, RPICK_DOTS_Y, RPICK_DOT_R, UI_TRACK);
-    }
-  }
+  // v13k R1: the side tabs replace the page dots
+  if (pages > 1) uiDrawRimPageTabs();
   if (mode != RPICK_FOR_START) {          // first boot has nowhere to go back to
     gfx->setTextColor(UI_INK_SOFT);
     gfx->setTextSize(2);
+  } else if (pages > 1) {
+    // v13p: first boot has no BACK, so the page it is on ("1/3") sits where
+    // the strip's name goes on every other screen. v13p2 (gate M4): on the
+    // same dark strip, cream on ink, not bare ink on the page
+    const char *pg = uiTabPageText();
+    uiNavStripFill();
+    gfx->setTextColor(UI_BG_DAY);
+    gfx->setTextSize(2);
+    gfx->setCursor(CX - (int)strlen(pg) * 6, NAV_NAME_Y);
+    gfx->print(pg);
   }
   uiChrome();
   gfx->flush();
@@ -8222,6 +10694,8 @@ static void renderRegionPick(uint8_t mode) {
 // whose sprite pack is missing must not be selectable, which is the whole point
 // of the gate. The chooser still SHOWS it, greyed, saying why.
 static int regionPickTap(int16_t x, int16_t y, uint8_t mode) {
+  // v13k R1: a tab pages (wrapping) and is never a row
+  if (int dir = uiPagerTabAt(x, y)) { uiPageBy(dir, true); return -1; }
   if (x < RPICK_X || x > RPICK_X + RPICK_W) return -1;
   uint8_t nreg = rpickRegions(mode);
   for (uint8_t row = 0; row < RPICK_PER_PAGE; row++) {
@@ -8298,84 +10772,12 @@ void renderCardMedals() {
   }
 }
 
-// pagina 3: progreso (nivel, evolucion, descuidos) — saca a la luz mecanicas
-// que antes eran invisibles (cuanto falta para subir/evolucionar y por que)
-void renderCardProgress() {
-  const DexEntry &d = DEX_TBL[pet.speciesId];
-  gfx->setTextColor(UI_INK);
-  gfx->setTextSize(3);
-  gfx->setCursor(CX - strlen(T(S_PROGRESS)) * 9, 44);
-  gfx->print(T(S_PROGRESS));
-
-  // nivel grande
-  char lv[10];
-  snprintf(lv, sizeof(lv), T(S_LVL_FMT), pet.level());
-  gfx->setTextSize(5);
-  gfx->setCursor(CX - strlen(lv) * 15, 86);
-  gfx->print(lv);
-
-  // barra de progreso al siguiente nivel (1 nivel = 60 min de juego)
-  uint8_t into = pet.ageMinutes % MINUTES_PER_LEVEL;
-  int bx = 93, bw = 280, by = 158, bh = 22;
-  gfx->fillRoundRect(bx, by, bw, bh, 6, UI_TRACK);
-  int fw = (bw - 4) * into / MINUTES_PER_LEVEL;
-  if (fw > 0) gfx->fillRoundRect(bx + 2, by + 2, fw, bh - 4, 5, UI_BAR_OK);
-  char nx[26];
-  snprintf(nx, sizeof(nx), T(S_NEXT_LVL_FMT), MINUTES_PER_LEVEL - into, pet.level() + 1);
-  gfx->setTextColor(UI_INK);
-  gfx->setTextSize(2);
-  gfx->setCursor(CX - strlen(nx) * 6, by + 32);
-  gfx->print(nx);
-
-  // estado de evolucion
-  gfx->setTextColor(UI_INK_SOFT);
-  gfx->setCursor(CX - strlen(T(S_EVO_LABEL)) * 6, 230);
-  gfx->print(T(S_EVO_LABEL));
-  char evoBuf[28];
-  const char *evo;
-  uint16_t evoCol = UI_INK;
-  if (d.evolvesTo == 0) {
-    evo = T(S_FINAL_FORM);
-  } else {
-    // The SAME sum canEvolveNow() uses -- including the day owed for retiring
-    // the previous creature early. A card that left evoPenalty() out would
-    // promise an evolution that then does not happen.
-    int needed = d.evolveLevel + pet.careMistakes + pet.evoPenalty();
-    if (pet.level() >= needed) {
-      if (pet.lowestStat() >= 40) { evo = T(S_EVO_READY); evoCol = UI_TEXT_OK; }
-      else { evo = T(S_EVO_BLOCKED); evoCol = UI_BAR_BAD; }
-    } else {
-      snprintf(evoBuf, sizeof(evoBuf), T(S_EVO_IN_FMT), needed - pet.level());
-      evo = evoBuf;
-    }
-  }
-  gfx->setTextColor(evoCol);
-  gfx->setCursor(CX - strlen(evo) * 6, 256);
-  gfx->print(evo);
-
-  // the day inherited from an early retire, said out loud -- otherwise this
-  // creature simply evolves late and the player has no way to know why
-  if (pet.evoPenalty()) {
-    gfx->setTextColor(UI_TEXT_WARN);
-    printWrapC(T(S_EVO_SLOW), CX, 280, 2, 400, 1, 18);
-    gfx->setTextSize(2);
-  }
-
-  // descuidos (retrasan la evolucion)
-  char ms[24];
-  snprintf(ms, sizeof(ms), T(S_MISTAKES_FMT), pet.careMistakes);
-  gfx->setTextColor(pet.careMistakes > 0 ? UI_TEXT_BAD : UI_INK);
-  gfx->setCursor(CX - strlen(ms) * 6, 312);
-  gfx->print(ms);
-}
-
 void renderCard() {
   gfx->fillScreen(RGB565_BLACK);
   gfx->fillCircle(CX, CY, 231, UI_BG_DAY);
   if (cardPage == 0) renderCardProfile();
   else if (cardPage == 1) renderCardStats();
-  else if (cardPage == 2) renderCardMoves();
-  else renderCardProgress();
+  else renderCardMoves();
 
   // One page indicator, not two (v11): the rim scrollbar uiChrome() draws is
   // the one every paged screen has, so the row of dots that sat at y 374 --
@@ -8391,7 +10793,7 @@ static void menuRowLabel(int i, char *out, size_t n) {
   switch (i) {
     case 0: snprintf(out, n, "%s", T(S_STATS)); break;
     case 1: snprintf(out, n, "%s", T(S_BAG)); break;
-    case 2: snprintf(out, n, T(S_POKEDEX_FMT), pet.registeredCount(), DEX_COUNT); break;
+    case 2: snprintf(out, n, "%s", T(S_TAB_DEX)); break;   // + the ball and n/N (drawMenu)
     case 3: snprintf(out, n, "%s", T(S_SETTINGS)); break;
     case 4: snprintf(out, n, "%s", T(S_RETIRE)); break;
     default: snprintf(out, n, "%s", T(S_RELEASE_BTN)); break;
@@ -8407,30 +10809,49 @@ static void menuRowLabel(int i, char *out, size_t n) {
 // proves the transcription; see CLAUDE.md on rpickPageCount() and
 // uiButtonHeights(), which exist for exactly this.
 int uiMenuRowCenterY(int i) { return MENU_ROW_Y(i) + MENU_ROW_H / 2; }
+// the panel and a row, for tests that measure the drawn style
+void uiMenuRects(int i, int *px, int *py, int *pw, int *ph, int *rx, int *ry, int *rw, int *rh) {
+  *px = MENU_X; *py = MENU_Y; *pw = MENU_W; *ph = MENU_H;
+  *rx = MENU_X + 18; *ry = MENU_ROW_Y(i); *rw = MENU_W - 36; *rh = MENU_ROW_H;
+}
 
 void drawMenu() {
   // dim the game behind the panel so the overlay reads as modal, and so it is
   // obvious that tapping the darkened area is a way out
   uiScrim();
 
-  gfx->fillRoundRect(MENU_X, MENU_Y, MENU_W, MENU_H, 18, UI_WHITE);
-  gfx->drawRoundRect(MENU_X, MENU_Y, MENU_W, MENU_H, 18, UI_INK);
+  // v13: the overlay look every dialog has -- the plates' cream with a 2 px
+  // ink rim, and each row a pill (round ends, 2 px rim) like the dialogs'
+  // buttons and BACK; a live row is white on the cream, so it still reads
+  // as a button, a dead one the neutral track, RELEASE the destructive red
+  gfx->fillRoundRect(MENU_X, MENU_Y, MENU_W, MENU_H, 30, UI_BG_DAY);
+  gfx->drawRoundRect(MENU_X, MENU_Y, MENU_W, MENU_H, 30, UI_INK);
+  gfx->drawRoundRect(MENU_X + 1, MENU_Y + 1, MENU_W - 2, MENU_H - 2, 29, UI_INK);
 
   for (int i = 0; i < MENU_ROWS; i++) {
     int y = MENU_ROW_Y(i);
     bool rel = (i == MENU_ROW_RELEASE);
     bool dead = (i == 4 && !pet.canRetireNow()) || (rel && !uiCanReleaseLive());
-    gfx->fillRoundRect(MENU_X + 18, y, MENU_W - 36, MENU_ROW_H, 12,
-                       dead ? UI_TRACK : rel ? UI_TEXT_BAD : UI_BG_DAY);
-    gfx->drawRoundRect(MENU_X + 18, y, MENU_W - 36, MENU_ROW_H, 12, UI_INK);
+    const int pr = MENU_ROW_H / 2;
+    gfx->fillRoundRect(MENU_X + 18, y, MENU_W - 36, MENU_ROW_H, pr,
+                       dead ? UI_TRACK : rel ? UI_TEXT_BAD : UI_WHITE);
+    gfx->drawRoundRect(MENU_X + 18, y, MENU_W - 36, MENU_ROW_H, pr, UI_INK);
+    gfx->drawRoundRect(MENU_X + 19, y + 1, MENU_W - 38, MENU_ROW_H - 2, pr - 1, UI_INK);
     char lbl[28];
     menuRowLabel(i, lbl, sizeof(lbl));
     gfx->setTextColor(rel && !dead ? UI_WHITE : UI_INK);
     gfx->setTextSize(2);
+    if (i == 2) {          // DEX, then the ball and n/N: a count, never a page (M2)
+      int ww = (int)strlen(lbl) * 12 - 2, gw = ww + 16 + uiDexCountW(), gx = CX - gw / 2;
+      gfx->setCursor(gx, y + MENU_ROW_H / 2 - 8);
+      gfx->print(lbl);
+      drawDexCount(gx + ww + 16, y + MENU_ROW_H / 2 - 8, UI_INK);
+      continue;
+    }
     gfx->setCursor(CX - (int)strlen(lbl) * 6, y + MENU_ROW_H / 2 - 8);
     gfx->print(lbl);
   }
-  uiDrawBackPill();   // the menu is drawn after uiChrome(), so it owns its pill
+  uiDrawInsideStrip();   // the menu is drawn after uiChrome(), so it owns its strip
 }
 
 // ---------- who you are raising ----------
@@ -8541,6 +10962,13 @@ static bool bagUseOnPet(ItemKey k) {
   return true;
 }
 
+// Where bag row i's picture sits: the mart's rule (uiMartIconCenter), on the
+// bag's own row.
+#define BAG_ROW_X 76
+void uiBagIconCenter(int row, int *cx, int *cy) {
+  *cx = BAG_ROW_X + 6 + ITEM_DISC_R; *cy = BAG_ROW_Y(row) + 25;
+}
+#define BAG_TEXT_X (BAG_ROW_X + 6 + 2 * ITEM_DISC_R + 6)
 void renderBag() {
   gfx->fillScreen(RGB565_BLACK);
   gfx->fillCircle(CX, CY, 231, UI_BG_DAY);
@@ -8565,9 +10993,12 @@ void renderBag() {
     bool usable = itemUsableInField(k);
     gfx->fillRoundRect(76, y, 314, 50, 10, usable ? UI_WHITE : UI_TRACK);
     gfx->drawRoundRect(76, y, 314, 50, 10, UI_INK);
+    // v13d: the mart row's cell -- the item's picture on its disc at the
+    // row's left, the name after it -- so a ball reads as a ball unread
+    { int icx, icy; uiBagIconCenter(i, &icx, &icy); drawItemIcon(k, icx, icy); }
     gfx->setTextColor(usable ? UI_INK : UI_INK_SOFT);   // still readable: it is your inventory
     gfx->setTextSize(2);
-    gfx->setCursor(92, y + 17);
+    gfx->setCursor(BAG_TEXT_X, y + 17);
     gfx->print(itemEntry(k).name);
     char cnt[8];
     snprintf(cnt, sizeof(cnt), "x%u", bag.count(k));
@@ -8623,6 +11054,75 @@ void bagTap(int16_t x, int16_t y) {
 // rather than a second list kept here -- the same reasoning as the bag's
 // weighted drop table, so a future item only needs a price to appear.
 
+// v13: every item has a picture, so a child who cannot read the row still
+// knows a ball from a potion. Original art from primitives (no sprites): a
+// capture ball in four colourways, a spray bottle in three, a cure bottle, and
+// three vitamin jars. Drawn on a white item disc of radius ITEM_DISC_R, the
+// way an item sits in its slot; every shape goes through gfx (fbOp sees it).
+// (ITEM_DISC_R is defined with the bag's geometry, which uses it first.)
+static void itemBallHalf(int cx, int cy, int r, uint16_t top, uint16_t bot) {
+  for (int dy = -r; dy <= r; dy++) {
+    int hw = (int)sqrtf((float)(r * r - dy * dy));
+    gfx->drawFastHLine(cx - hw, cy + dy, 2 * hw + 1, dy < 0 ? top : bot);
+  }
+}
+void drawItemIcon(uint8_t k, int cx, int cy) {   // k: an ItemKey
+  gfx->fillCircle(cx, cy, ITEM_DISC_R, UI_WHITE);
+  gfx->drawCircle(cx, cy, ITEM_DISC_R, UI_INK);
+  const ItemEntry &e = itemEntry(k);
+  if (e.category == IC_BALL) {
+    static const uint16_t TOP[4] = { C565(0xE8, 0x40, 0x38), C565(0x38, 0x70, 0xE0),
+                                     C565(0x30, 0x30, 0x38), C565(0x8A, 0x40, 0xC8) };
+    int v = k - IT_POKEBALL; if (v < 0 || v > 3) v = 0;
+    const int r = 12;
+    itemBallHalf(cx, cy, r, TOP[v], UI_WHITE);
+    if (v == 1) {                       // two red flashes on the blue
+      gfx->fillRect(cx - 9, cy - 8, 4, 5, C565(0xE8, 0x40, 0x38));
+      gfx->fillRect(cx + 6, cy - 8, 4, 5, C565(0xE8, 0x40, 0x38));
+    } else if (v == 2) {                // yellow bands on the dark top
+      gfx->fillRect(cx - 9, cy - 9, 5, 7, C565(0xF8, 0xD0, 0x30));
+      gfx->fillRect(cx + 5, cy - 9, 5, 7, C565(0xF8, 0xD0, 0x30));
+    } else if (v == 3) {                // pink spots on the purple
+      gfx->fillCircle(cx - 6, cy - 7, 2, C565(0xF0, 0x80, 0xC0));
+      gfx->fillCircle(cx + 6, cy - 7, 2, C565(0xF0, 0x80, 0xC0));
+    }
+    gfx->fillRect(cx - r, cy - 1, 2 * r + 1, 3, UI_INK);
+    gfx->drawCircle(cx, cy, r, UI_INK);
+    gfx->fillCircle(cx, cy, 4, UI_INK);
+    gfx->fillCircle(cx, cy, 2, UI_WHITE);
+  } else if (e.category == IC_HEAL || e.category == IC_CURE) {
+    uint16_t body = e.category == IC_CURE ? C565(0xF2, 0xD0, 0x40)
+                  : k == IT_SUPERPOTION ? C565(0xF0, 0x98, 0x30)
+                  : k == IT_HYPERPOTION ? C565(0xE0, 0x48, 0x98) : C565(0x9A, 0x5B, 0xD0);
+    gfx->fillRect(cx - 5, cy - 14, 10, 4, UI_INK);                      // the trigger cap
+    gfx->fillRect(cx - 3, cy - 10, 6, 4, C565(0xC8, 0xC8, 0xD0));     // the neck
+    gfx->drawRect(cx - 3, cy - 10, 6, 4, UI_INK);
+    gfx->fillRoundRect(cx - 9, cy - 6, 18, 19, 5, body);
+    gfx->drawRoundRect(cx - 9, cy - 6, 18, 19, 5, UI_INK);
+    if (e.category == IC_CURE) {                                          // a white plus
+      gfx->fillRect(cx - 1, cy - 2, 3, 11, UI_WHITE);
+      gfx->fillRect(cx - 5, cy + 2, 11, 3, UI_WHITE);
+    } else {
+      gfx->fillRect(cx - 6, cy - 3, 3, 9, UI_WHITE);                     // the shine
+    }
+  } else {                                                                // a vitamin jar
+    uint16_t jar = k == IT_IRON ? C565(0x60, 0x80, 0xB0)
+                 : k == IT_CARBOS ? C565(0x50, 0xB0, 0x58) : C565(0xD8, 0x50, 0x40);
+    gfx->fillRoundRect(cx - 10, cy - 7, 20, 20, 4, jar);
+    gfx->drawRoundRect(cx - 10, cy - 7, 20, 20, 4, UI_INK);
+    gfx->fillRect(cx - 11, cy - 13, 22, 6, C565(0xB8, 0xB8, 0xC0));    // the lid
+    gfx->drawRect(cx - 11, cy - 13, 22, 6, UI_INK);
+    gfx->fillRect(cx - 10, cy - 1, 20, 7, UI_WHITE);                    // the label
+    gfx->drawFastHLine(cx - 10, cy - 1, 20, UI_INK);
+    gfx->drawFastHLine(cx - 10, cy + 5, 20, UI_INK);
+  }
+}
+// Where a row's picture sits: a disc at the row's left, the name after it.
+void uiMartIconCenter(int row, int *cx, int *cy) {
+  *cx = MART_ROW_X + 6 + ITEM_DISC_R; *cy = MART_ROW_Y(row) + MART_ROW_H / 2;
+}
+#define MART_TEXT_X (MART_ROW_X + 6 + 2 * ITEM_DISC_R + 6)
+
 uint8_t martPages() {
   uint8_t n = martSellableCount();
   return n ? (uint8_t)((n + MART_PER_PAGE - 1) / MART_PER_PAGE) : 1;
@@ -8633,38 +11133,31 @@ void renderMart() {
   gNight = pet.sleeping || h < 6 || h >= 20;
   drawScene(pet.isEgg() ? 0 : DEX_TBL[pet.speciesId].biome, millis(), gNight);
 
+  if (!uiNavTitleOff()) {   // the strip names it once, over the dots
   gfx->fillRoundRect(78, 28, 310, 54, 14, UI_BG_DAY);
   gfx->drawRoundRect(78, 28, 310, 54, 14, UI_INK);
   gfx->setTextColor(UI_INK);
   gfx->setTextSize(3);
   gfx->setCursor(CX - (int)strlen(T(S_MART)) * 9, 44);
   gfx->print(T(S_MART));
+  }
 
-  // Wallet is bold (size 4) and, unlike the title, sits directly on the night
-  // scene rather than a light pill -- inkColor() is what the main screen's own
-  // text uses to stay legible after dark, and these three lines need the same
-  // switch since nothing behind them does it for them.
+  // v13: the wallet is size 2, quieter than the MART title above it (it was
+  // size 4, the loudest thing on the screen), and the pedometer bookkeeping is
+  // one short line, "1 step = $1"; the lifetime step count left this screen
+  // (STATS on the console still prints it). Both stand on the painted scene,
+  // so each gets a plate, and inkColor() keeps them legible after dark.
   uint16_t ink = inkColor();
   char wl[24];
   snprintf(wl, sizeof(wl), T(S_WALLET_FMT), (unsigned long)pet.wallet);
-  // v12c: these three lines stand on the painted scene itself, so each one
-  // gets a plate (same as the home screen's); bare they read 1.09:1 at sunset.
   gfx->setTextColor(ink);
-  gfx->setTextSize(4);
-  uiPlateText(CX - (int)strlen(wl) * 12, 116, (int)strlen(wl), 4, ink);
-  gfx->setCursor(CX - (int)strlen(wl) * 12, 116);
-  gfx->print(wl);
-
   gfx->setTextSize(2);
-  gfx->setTextColor(ink);
-  uiPlateText(CX - (int)strlen(T(S_MART_RATE)) * 6, 156, (int)strlen(T(S_MART_RATE)), 2, ink);
-  gfx->setCursor(CX - (int)strlen(T(S_MART_RATE)) * 6, 156);
+  uiPlateText(CX - (int)strlen(wl) * 6, 120, (int)strlen(wl), 2, ink);
+  gfx->setCursor(CX - (int)strlen(wl) * 6, 120);
+  gfx->print(wl);
+  uiPlateText(CX - (int)strlen(T(S_MART_RATE)) * 6, 150, (int)strlen(T(S_MART_RATE)), 2, ink);
+  gfx->setCursor(CX - (int)strlen(T(S_MART_RATE)) * 6, 150);
   gfx->print(T(S_MART_RATE));
-  char sv[64];
-  snprintf(sv, sizeof(sv), T(S_MART_STEPS_FMT), (unsigned long)pet.stepsTotal);
-  uiPlateText(CX - (int)strlen(sv) * 6, 176, (int)strlen(sv), 2, ink);
-  gfx->setCursor(CX - (int)strlen(sv) * 6, 176);
-  gfx->print(sv);
 
   uint8_t n = martSellableCount();
   uint8_t pages = martPages();
@@ -8680,13 +11173,14 @@ void renderMart() {
     // UI_BG_DAY); grey/dimmed otherwise, matching the bag's unusable rows.
     gfx->fillRoundRect(MART_ROW_X, y, MART_ROW_W, MART_ROW_H, 10, afford ? UI_BAR_OK : UI_TRACK);
     gfx->drawRoundRect(MART_ROW_X, y, MART_ROW_W, MART_ROW_H, 10, UI_INK);
-    gfx->setTextColor(afford ? UI_INK : 0x8410);
+    { int icx, icy; uiMartIconCenter(i, &icx, &icy); drawItemIcon(k, icx, icy); }
+    gfx->setTextColor(afford ? UI_INK : UI_DISABLED_TEXT);
     gfx->setTextSize(2);
-    gfx->setCursor(MART_ROW_X + 12, y + 16);
+    gfx->setCursor(MART_TEXT_X, y + 16);
     gfx->print(itemEntry(k).name);
     char pr[10];
     snprintf(pr, sizeof(pr), "$%u", price);
-    gfx->setCursor(MART_ROW_X + MART_ROW_W - 12 - (int)strlen(pr) * 12, y + 16);
+    gfx->setCursor(MART_ROW_X + MART_ROW_W - 8 - (int)strlen(pr) * 12, y + 16);   // 8: room for HYPER POTION beside its picture
     gfx->print(pr);
   }
   // No "1/4" under the rows: there is no room above the BACK pill's hit rect,
@@ -8695,19 +11189,29 @@ void renderMart() {
 
   // Asked before it happens -- what the choice costs is on screen before the
   // tap, same rule as the release/retire dialogs.
+  if (!martConfirmItem) uiDrawRimPageTabs();   // v13k R1: the side tabs page the Mart
   if (martConfirmItem) {
     char q[40];
     snprintf(q, sizeof(q), T(S_MART_BUY_Q), itemEntry(martConfirmItem).name);
     char cost[24];
     snprintf(cost, sizeof(cost), T(S_MART_PRICE_FMT),
              (unsigned long)itemEntry(martConfirmItem).price);
+    // the thing being bought, as its row shows it, over the question: the
+    // picture says what the question asks to a child who cannot read it
+    extern int gDlgPictureH, gDlgPictureY;   // with drawDialog(), below
+    gDlgPictureH = 2 * ITEM_DISC_R + 1 + 10;
     drawConfirmPanel(q, cost, nullptr, UI_INK_SOFT, T(S_YES), T(S_NO), false);
+    drawItemIcon(martConfirmItem, CX, gDlgPictureY + ITEM_DISC_R);
+    gDlgPictureH = 0;
   }
   uiChrome();
   gfx->flush();
 }
 
 void martTap(int16_t x, int16_t y) {
+  if (!martConfirmItem) {
+    if (int dir = uiPagerTabAt(x, y)) { uiPageBy(dir, true); return; }   // R1 tabs (wrap)
+  }
   if (martConfirmItem) {
     int hit = uiConfirmHit(x, y);
     if (hit == 1) {                                  // YES
@@ -8749,6 +11253,15 @@ void martTap(int16_t x, int16_t y) {
 // HERE and remembered, because a capture has to hand back the creature that was
 // actually fought. Re-rolling any of it at capture time would mean the thing
 // you caught was not the thing on screen.
+// The best level among the creatures the player can field in a wild fight:
+// the live one and every party member. HARD's band sits just above it.
+uint8_t wildTeamTop() {
+  uint8_t top = pet.isEgg() ? 1 : pet.level();
+  for (int i = 0; i < PARTY_SLOTS; i++)
+    if (!party.slots[i].empty() && party.slots[i].level > top) top = party.slots[i].level;
+  return top;
+}
+
 bool startWildBattle(uint8_t region, bool hard) {
   if (pet.isEgg() || pet.ceremony != CER_NONE) return false;
   if (region >= REGION_COUNT || !regionAvailable(region)) return false;
@@ -8758,10 +11271,12 @@ bool startWildBattle(uint8_t region, bool hard) {
   // R_LEGENDARIO gap, but a future region might. Fall back rather than refusing
   // the encounter, since "nothing happened" reads as a broken button.
   if (!dex) dex = wildPickSpecies(region, R_COMUN, random(65536));
+  if (gWildForceDex) dex = gWildForceDex;   // v13l: the visitor you tapped
   if (!dex) return false;
 
-  uint8_t lo = wildLevelMin(pet.level(), hard);
-  uint8_t hi = wildLevelMax(pet.level(), hard);
+  uint8_t top = wildTeamTop();
+  uint8_t lo = wildLevelMin(pet.level(), top, hard);
+  uint8_t hi = wildLevelMax(pet.level(), top, hard);
   wildDex = dex;
   wildLvl = (uint8_t)(lo + random(hi - lo + 1));
   for (int i = 0; i < 4; i++) wildIv[i] = (uint8_t)(8 + random(24));
@@ -8799,8 +11314,10 @@ bool startWildBattle(uint8_t region, bool hard) {
   btlMenu = 0;
   btlBagPage = 0;
   btlWinUntil = 0;
+  btlChangedSet = false;   // v13g: a new fight is a new screen, nothing to guard yet
   btlSwapWho = -1;
   btlFaintUntil[0] = btlFaintUntil[1] = 0;
+  btlFaintPend[0] = btlFaintPend[1] = false; btlHitFrom[0] = btlHitFrom[1] = 0;
   btlEnterUntil[0] = btlEnterUntil[1] = 0;
   btlHpShown[0] = btlYou.maxHp;
   btlHpShown[1] = btlFoe.maxHp;
@@ -8864,13 +11381,18 @@ void renderTrain() {
     gfx->fillRoundRect(TRAIN_X + 18, y, TRAIN_W - 36, TRAIN_ROW_H, 12,
                        passive ? UI_TRACK : UI_BG_DAY);
     gfx->drawRoundRect(TRAIN_X + 18, y, TRAIN_W - 36, TRAIN_ROW_H, 12, UI_INK);
+    // D6 (v13e): each row leads with its picture on an item disc -- a fist,
+    // a wing, a shield -- and the word and bar move right of it
+    int icx = TRAIN_X + 45, icy = y + TRAIN_ROW_H / 2;
+    infoDisc(icx, icy);
+    if (i == 0) iconFist(icx, icy); else if (i == 1) iconWing(icx, icy); else iconShield(icx, icy);
     gfx->setTextColor(UI_INK);
     gfx->setTextSize(2);
-    gfx->setCursor(TRAIN_X + 32, y + 10);
+    gfx->setCursor(TRAIN_X + 71, y + 10);
     gfx->print(lbl[i]);
 
     uint8_t pct = trainPct(cur[i], cap[i]);
-    int bx = TRAIN_X + 32, bw = TRAIN_W - 64, bh = 12, by = y + 34;
+    int bx = TRAIN_X + 71, bw = TRAIN_W - 103, bh = 12, by = y + 34;
     gfx->fillRoundRect(bx, by, bw, bh, 4, UI_TRACK);
     int fw = (bw - 4) * pct / 100;
     if (fw > 0)
@@ -8887,38 +11409,148 @@ void renderTrain() {
 // Storage past the six that fight. A creature is moved by picking a party slot
 // and then a box slot, which swaps them -- so one gesture covers deposit,
 // withdraw and exchange rather than needing three.
+// R1 (v13k, NAVSYS): ONE paging control. Every screen that pages -- the box,
+// ME's pages, WILD's regions, the gym ladder's regions -- draws these two side
+// tabs and answers them through uiPageTabAt(); each names the page it goes to
+// ("n/N"). The drawing was the box's own (paging A, v13e), lifted out so the
+// four screens cannot drift apart.
+// v13p (design review 1): the tab is an ARROW only. Its "n/N" named the page it
+// went to, so page 1's left tab said 3/3 and kids read it as where they were.
+// Where you are is the bar's job now (uiTabPageText, "BOX 1/3").
+void uiDrawPageTab(int dir) {
+  int x, y, w, h; uiNavTabDrawnRect(dir, &x, &y, &w, &h);
+  gfx->fillRoundRect(x, y, w, h, 12, UI_BG_DAY);
+  gfx->drawRoundRect(x, y, w, h, 12, UI_INK);
+  gfx->drawRoundRect(x + 1, y + 1, w - 2, h - 2, 11, UI_INK);
+  int cx = x + w / 2, ty = y + h / 2;
+  if (dir < 0) gfx->fillTriangle(cx - 9, ty, cx + 7, ty - 11, cx + 7, ty + 11, UI_INK);
+  else gfx->fillTriangle(cx + 9, ty, cx - 7, ty - 11, cx - 7, ty + 11, UI_INK);
+}
+// v13p: where the side tabs are, the page they move: ONE answer for every
+// tabbed screen -- the box, ME, the Pokedex grid and chooser, the Mart, the
+// first-boot region chooser, the team and LINK pickers and the battle bag
+// (uiPagerTarget), plus WILD's region and the gym ladder's region, which page
+// their own variables. False on a screen without tabs or with one page.
+bool uiTabPos(int *pos, int *n) {
+  int p = 0, k = 1;
+  switch (uiCurrentScreen()) {
+    case SCR_EXPLORE: exploreRegionPos(currentExploreRegion(), &p, &k); break;
+    case SCR_GYM: p = gymRegion; k = GYM_REGIONS; break;
+    default: {
+      if (!uiPageTabsShown()) return false;
+      // v13p3: a creature's card over the Dex grid draws no tabs, so it has
+      // no page either (its bar says DEX alone, v13p3_test section 1)
+      if (uiCurrentScreen() == SCR_GALLERY && galleryDetail) return false;
+      uint8_t nn = 1; uint8_t *pp = uiPagerTarget(&nn);
+      if (!pp) return false;
+      p = *pp; k = nn;
+      break;
+    }
+  }
+  if (k < 2) return false;
+  if (pos) *pos = p;
+  if (n) *n = k;
+  return true;
+}
+// "n/N" for the page showing, or "" where there are no tabs: the bar prints
+// it after the screen's name.
+const char *uiTabPageText() {
+  static char t[12];
+  int p, n;
+  if (!uiTabPos(&p, &n)) { t[0] = 0; return t; }
+  snprintf(t, sizeof t, "%d/%d", p + 1, n);
+  return t;
+}
+// The bar's line for a tabbed screen: the word, a space, then n/N (the word
+// alone where there are no tabs to page with).
+const char *uiTabBarName(const char *word) {
+  static char b[28];
+  const char *pg = uiTabPageText();
+  if (!pg[0]) return word;
+  snprintf(b, sizeof b, "%s %s", word, pg);
+  return b;
+}
+// The side tabs of whatever tabbed screen is up: two arrows, or nothing on a
+// screen with one page (WILD's regions and the gym ladder's too, v13p).
+void uiDrawRimPageTabs() {
+  if (!uiTabPos(nullptr, nullptr)) return;   // one page: nothing to page to
+  for (int dir = -1; dir <= 1; dir += 2) uiDrawPageTab(dir);
+}
+// Which page tab a point is on: -1 left, +1 right, 0 neither (their hit rects,
+// uiNavTabRect: 100 x 110 at the rim, clear of every lane's content).
+// The side tabs of a tabbed screen with pages to turn: -1 / +1, else 0.
+int uiPagerTabAt(int16_t x, int16_t y) {
+  if (!uiPageTabsShown() || uiPagerPages() < 2) return 0;
+  return uiPageTabAt(x, y);
+}
+int uiPageTabAt(int16_t x, int16_t y) {
+  for (int dir = -1; dir <= 1; dir += 2) {
+    int rx, ry, rw, rh; uiNavTabRect(dir, &rx, &ry, &rw, &rh);
+    if (x >= rx && x < rx + rw && y >= ry && y < ry + rh) return dir;
+  }
+  return 0;
+}
+
+// The banner over the ring and the shelves (v13k, NAVSYS 3 A): SWAP in
+// orange carrying the creature that is moving (none when an empty party slot
+// is waiting to be filled), or DONE in green with a tick for DONE_BANNER_MS
+// after the trade. One shape for the whole swap, so the mode is never a
+// sentence a pre-reader has to read.
+void drawSwapBanner(const PartyMon *carry, bool done) {
+  int x, y, w, h; uiSwapBannerRect(&x, &y, &w, &h);
+  x += uiSwapShakeDx();
+  gfx->fillRoundRect(x, y, w, h, h / 2, done ? UI_BAR_OK : UI_BAR_WARN);
+  gfx->drawRoundRect(x, y, w, h, h / 2, UI_INK);
+  const char *t = T(done ? S_DONE : S_SWAP);
+  int tw = (int)strlen(t) * 12 - 1, icx = x + 34, tx = x + 60 + (w - 60 - 16 - tw) / 2;
+  if (done) {                       // a tick, 3 px, in ink
+    for (int k = -1; k <= 1; k++) {
+      gfx->drawLine(icx - 9, y + h / 2 + k, icx - 3, y + h / 2 + 6 + k, UI_INK);
+      gfx->drawLine(icx - 3, y + h / 2 + 6 + k, icx + 9, y + h / 2 - 7 + k, UI_INK);
+    }
+  } else if (carry && !carry->empty()) {
+    const uint8_t *th = thumbs.get(carry->dex);
+    if (th) drawThumbFit(th, icx, y + h / 2, 40, 40, false);
+  } else {
+    tx = x + (w - tw) / 2;          // nothing carried: the word alone, centred
+  }
+  gfx->setTextColor(UI_INK);
+  btlPrintBold(tx, y + (h - 14) / 2, 2, t);
+}
+
 void renderBox() {
   gfx->fillScreen(RGB565_BLACK);
   gfx->fillCircle(CX, CY, 231, UI_BG_DAY);
-  char head[32];
-  snprintf(head, sizeof(head), T(S_BOX_FMT), party.boxCount(), BOX_SLOTS);
-  gfx->setTextColor(UI_INK);
-  if (!boxSwapFrom) {   // a pending swap takes the header's place, like the party's
-    gfx->setTextSize(2);
-    gfx->setCursor(CX - (int)strlen(head) * 6, 48);
-    gfx->print(head);
+  // v13k (NAVSYS 3b = S): two soft blue shelves, no title (the strip says
+  // BOX n/3), no cell outlines; each creature stands on a ground shadow on its
+  // shelf with its level under it, an empty slot is a faint dot.
+  for (int row = 0; row < 2; row++) {
+    int gy = row ? BOXS_FOOT1 : BOXS_FOOT0;
+    gfx->fillRoundRect(BOXS_SHELF_X, gy - BOXS_SHELF_UP, BOXS_SHELF_W, BOXS_SHELF_H, BOXS_SHELF_R, BOX_BLUE);
   }
   for (uint8_t i = 0; i < BOX_PER_PAGE; i++) {
     uint8_t idx = boxPage * BOX_PER_PAGE + i;
     if (idx >= BOX_SLOTS) break;
-    drawPartySlot(i, party.box[idx]);
-  }
-  {
-    char pg[12];
-    snprintf(pg, sizeof(pg), "%u/%u", (unsigned)(boxPage + 1),
-             (unsigned)(BOX_SLOTS / BOX_PER_PAGE));
-    drawPartyHub(pg, T(S_BOX_BTN), boxSwapFrom != 0);
-  }
-  if (boxSwapFrom) {
-    // The swap prompt is the decision: size 2, two lines over the ring, in
-    // the header's place -- under the ring is the BACK pill's now (v11).
-    const PartyMon &p = party.slots[boxSwapFrom - 1];
-    char sub[40];
-    snprintf(sub, sizeof(sub), T(S_BOX_SWAP),
-             p.empty() ? "-" : (p.nick[0] ? p.nick : DEX_TBL[p.dex].name));
+    const PartyMon &m = party.box[idx];
+    int cx, gy; boxSlotFoot(i, &cx, &gy);
+    if (m.empty()) { gfx->fillCircle(cx, gy - 23, 7, BOX_DOT); continue; }
+    uiGroundShadow(cx, gy, 30, BOXS_SHELF_X, BOXS_SHELF_X + BOXS_SHELF_W - 1);
+    const uint8_t *th = thumbs.get(m.dex);
+    if (th) drawThumbCell(th, cx - BOXS_CELL / 2, gy + dexgFoot() - BOXS_CELL, BOXS_CELL, BOXS_CELL, 0 /* DEXC_COLOUR */);
+    if (m.shiny) drawShinyMark(cx + 30, gy - 56, 5);
+    char lv[12];
+    snprintf(lv, sizeof(lv), T(S_LVL_FMT), (unsigned)m.level);
     gfx->setTextColor(UI_INK);
-    printWrapC(sub, CX, PSLOT_PROMPT_TOP, 2, 320, 2, 18);
+    gfx->setTextSize(2);
+    gfx->setCursor(cx - (int)strlen(lv) * 6, gy + 10);
+    gfx->print(lv);
   }
+  // Box paging A (v13e): a page tab each side, the side-tab shape (cream,
+  // 2 px ink rim, a triangle over the page it goes to). The rim drag still
+  // pages too; both go through uiPageBy().
+  uiDrawRimPageTabs();
+  // a party slot is waiting: the SWAP banner carries it (v13k, R2)
+  if (boxSwapFrom) drawSwapBanner(&party.slots[boxSwapFrom - 1], false);
   uiChrome();
   gfx->flush();
 }
@@ -8943,18 +11575,26 @@ void boxTap(int16_t x, int16_t y) {
     }
     return;   // a miss does nothing; BACK closes the sheet (v11)
   }
+  if (int dir = uiPageTabAt(x, y)) { uiPageBy(dir, true); return; }   // the page tabs (wrap)
   for (uint8_t i = 0; i < BOX_PER_PAGE; i++) {
     uint8_t idx = boxPage * BOX_PER_PAGE + i;
     if (idx >= BOX_SLOTS) break;
-    if (partySlotAt(x, y) != (int)i) continue;
+    if (boxSlotAt(x, y) != (int)i) continue;
     if (boxSwapFrom) {           // a party slot is waiting: complete the trade
       if (party.slots[boxSwapFrom - 1].empty() && party.box[idx].empty()) {
         uiDeny();
         return;
       }
+      // Depositing into an empty box slot must leave the party with someone in
+      // it (the proxy's rule; swapPartyBox() itself would allow an empty party).
+      if (party.box[idx].empty() && party.count() <= 1) { boxShakeAt = millis() | 1; uiDeny(); return; }
       party.swapPartyBox(boxSwapFrom - 1, idx);
       boxSwapFrom = 0;
       boxSel = 0;
+      // v13k: the trade is the end of the job -- back to the party, which says
+      // DONE for a moment over the creature that arrived (no BACK tap needed)
+      boxOpen = false;
+      boxDoneUntil = millis() + DONE_BANNER_MS;
       uiSfx(SFX_MEDAL);
       return;
     }
@@ -9004,20 +11644,6 @@ void printFit(const char *s, int x, int y, int step) {
   gfx->setTextSize(2);
 }
 
-// A slot's name, WHOLE, centred on cx from row y. The tile is clear to
-// PSLOT_R - 2 and a name row reaches 7 px off the centre line, so with 3 px
-// of clearance the ink may span 2 * 44 = 88 px: SNORLAX (82) at step 0,
-// ALAKAZAM (87) at step 1, CRABOMINABLE (83) at step 2. Names never run past
-// 12 letters. Two lines are not an option: the level sits under the name, and
-// below it the tile is too narrow for "Lv.54".
-void slotName(const char *nm, int cx, int y) {
-  int n = (int)strlen(nm);
-  int clear = PSLOT_R - 2 - 3;                       // last column the ink may reach
-  int room = 2 * (int)sqrtf((float)(clear * clear - 7 * 7));
-  int step = fitStep(n, room);
-  printFit(nm, cx - fitInk(n, step) / 2, y, step);
-}
-
 // The shiny mark: a gold plus with a 1 px ink outline. Gold alone on white
 // was 2.14:1; the outline is what carries it.
 void drawShinyMark(int x, int y, int arm) {
@@ -9027,6 +11653,18 @@ void drawShinyMark(int x, int y, int arm) {
   gfx->fillRect(x - 1, y - arm, 3, 2 * arm + 1, UI_BAR_WARN);
 }
 
+// A capture ball in outline only, in the faint scroll grey: "a creature
+// goes here". 2 px strokes, radius EMPTY_BALL_R, centred on (cx, cy).
+#define EMPTY_BALL_R 22
+void drawEmptyBall(int cx, int cy) {
+  const uint16_t c = UI_SCROLL_DAY;
+  gfx->drawCircle(cx, cy, EMPTY_BALL_R, c);
+  gfx->drawCircle(cx, cy, EMPTY_BALL_R - 1, c);
+  gfx->fillRect(cx - EMPTY_BALL_R, cy - 1, 2 * EMPTY_BALL_R + 1, 2, c);
+  gfx->fillCircle(cx, cy, 7, UI_TRACK);
+  gfx->drawCircle(cx, cy, 7, c);
+  gfx->drawCircle(cx, cy, 6, c);
+}
 void drawPartySlot(int i, const PartyMon &m) {
   int cx, cy;
   partySlotPos(i, &cx, &cy);
@@ -9034,18 +11672,18 @@ void drawPartySlot(int i, const PartyMon &m) {
   gfx->drawCircle(cx, cy, PSLOT_R, UI_INK);
   gfx->drawCircle(cx, cy, PSLOT_R - 1, UI_INK);
   if (m.empty()) {
-    gfx->setTextColor(UI_INK_SOFT);   // 0x8410 on the track was 2.6:1
-    // through the same fitting as a name, so no language's word can reach
-    // the outline (the old "- empty -" was 106 px in an 88 px row)
-    slotName(T(S_PARTY_EMPTY), cx, cy - 8);
+    // v13d: an empty slot is a faint ball outline, no word -- "empty" was the
+    // one lowercase slot word, and a pre-reader could not read it anyway
+    drawEmptyBall(cx, cy);
     return;
   }
+  // D7 = A (v13e): the creature at about twice its old size, over its level.
+  // The name is not on the ring any more -- the opened card says it -- so a
+  // slot is a picture a pre-reader can find, not a word squeezed into 94 px.
+  // The box (PSLOT_SPR_W x PSLOT_SPR_H, centred PSLOT_SPR_DY over the slot's
+  // middle) keeps every drawn pixel inside the slot's disc (v13e_test).
   const uint8_t *th = thumbs.get(m.dex);
-  if (th) drawThumb(th, cx - 40, cy - 68, 1, false);
-  const DexEntry &d = DEX_TBL[m.dex];
-  const char *nm = m.nick[0] ? m.nick : d.name;
-  gfx->setTextColor(readableOn(d.accent, UI_BG_DAY, 4.5f));
-  slotName(nm, cx, cy - 6);
+  if (th) drawThumbFit(th, cx, cy + PSLOT_SPR_DY, PSLOT_SPR_W, PSLOT_SPR_H, false);
   if (m.shiny) {   // a gold four-point star, inside the tile beside the creature
     drawShinyMark(cx + 28, cy - 22, 5);   // farthest outline pixel 42 px out
   }
@@ -9072,6 +11710,26 @@ void drawPartyHub(const char *top, const char *bot, bool armed) {
   gfx->print(bot);
 }
 
+// The party's hub as the box (v13k): the box's blue, a little crate, and how
+// full the box is -- so the way in looks like where it goes.
+void drawBoxHub() {
+  gfx->fillCircle(CX, PSLOT_CY, PSLOT_HUB_R, BOX_BLUE);
+  gfx->drawCircle(CX, PSLOT_CY, PSLOT_HUB_R, UI_INK);
+  gfx->drawCircle(CX, PSLOT_CY, PSLOT_HUB_R - 1, UI_INK);
+  int cx = CX, cy = PSLOT_CY - 12;             // the crate: a lid over a body, a handle slot
+  gfx->fillRect(cx - 14, cy - 5, 29, 18, UI_WHITE);
+  gfx->drawRect(cx - 14, cy - 5, 29, 18, UI_INK);
+  gfx->fillRect(cx - 17, cy - 12, 35, 8, C565(0x58, 0x7C, 0xB8));
+  gfx->drawRect(cx - 17, cy - 12, 35, 8, UI_INK);
+  gfx->fillRect(cx - 5, cy, 11, 4, UI_INK);
+  char bl[24];
+  snprintf(bl, sizeof(bl), "%u/%u", party.boxCount(), BOX_SLOTS);
+  gfx->setTextColor(UI_INK);
+  gfx->setTextSize(2);
+  gfx->setCursor(CX - (int)strlen(bl) * 6, PSLOT_CY + 12);
+  gfx->print(bl);
+}
+
 void renderParty() {
   gfx->fillScreen(RGB565_BLACK);
   gfx->fillCircle(CX, CY, 231, UI_BG_DAY);
@@ -9080,38 +11738,39 @@ void renderParty() {
   snprintf(head, sizeof(head), T(S_PARTY_FMT), party.count());
   gfx->setTextColor(UI_INK);
   // a pending choice takes the title's place (see below); otherwise the title
-  if (!boxSel && !partyPick) {
+  if (!boxSel && !partyPick && !uiNavTitleOff()) {   // the strip names it once, over the dots
     gfx->setTextSize(3);
     gfx->setCursor(CX - (int)strlen(head) * 9, 42);
     gfx->print(head);
   }
 
   // the box lives behind the hub in the middle of the ring; it also shows how
-  // full it is, so the player knows there is anything in there without opening
-  if (!partyPick) {
-    char bl[24];
-    snprintf(bl, sizeof(bl), "%u/%u", party.boxCount(), BOX_SLOTS);
-    drawPartyHub(bl, T(S_BOX_BTN), boxSwapFrom != 0);
-  }
+  // full it is, so the player knows there is anything in there without opening.
+  // v13k (NAVSYS 3 A): the hub IS the box -- its blue and a crate, no word
+  if (!partyPick) drawBoxHub();
 
-  if (boxSel) {
-    const PartyMon &b = party.box[boxSel - 1];
-    char sw[44];
-    snprintf(sw, sizeof(sw), T(S_BOX_SWAP),
-             b.nick[0] ? b.nick : DEX_TBL[b.dex].name);
-    gfx->setTextColor(UI_INK);
-    printWrapC(sw, CX, PSLOT_PROMPT_TOP, 2, 320, 2, 18);
-  }
+  // v13k: a pending swap is the banner, never a sentence -- carrying the box
+  // creature that waits for a slot (boxSel), or the party one picked to go
+  // (boxSwapFrom, also ringed in orange); DONE for a moment after a trade
+  if (boxSel) drawSwapBanner(&party.box[boxSel - 1], false);
+  else if (boxSwapFrom && !partyPick) drawSwapBanner(&party.slots[boxSwapFrom - 1], false);
+  else if (uiDoneBannerUp() && !partyPick) drawSwapBanner(nullptr, true);
 
   // when a newcomer is waiting, say so instead of the usual hint. The urgency
   // is carried by the red CLOSE button below, not by tinting the sentence:
   // UI_BAR_BAD as small text on cream is 3.2:1.
   if (partyPick) {
     gfx->setTextColor(UI_INK);
-    printWrapC(T(S_PARTY_FULL), CX, PSLOT_PROMPT_TOP, 2, 320, 2, 18);
+    // v13d: "REPLACE WHO?", one line; the long sentence (still the mon
+    // sheet's reason) took two over the ring
+    printWrapC(T(S_PARTY_REPLACE), CX, PSLOT_PROMPT_TOP, 2, 320, 1, 18);
   }
 
   for (int i = 0; i < PARTY_SLOTS; i++) drawPartySlot(i, party.slots[i]);
+  if (boxSwapFrom && !partyPick && !boxSel) {   // the one ring a pick adds (orange, 3 px)
+    int cx, cy; partySlotPos(boxSwapFrom - 1, &cx, &cy);
+    for (int k = 2; k <= 4; k++) gfx->drawCircle(cx, cy, PSLOT_R + k, UI_BAR_WARN);
+  }
 
   // Leaving is the BACK pill, as everywhere (v11) -- except when a newcomer is
   // waiting: then leaving LETS IT GO, which is a decision, so it stays a red
@@ -9160,9 +11819,11 @@ int uiKbKeyAt(int x, int y) {
   for (int i = 0; i < KB_KEY_COUNT; i++) {
     int kx, ky, kw, kh; uiKbKeyRect(i, &kx, &ky, &kw, &kh);
     int gx = (KB_PITCH_X - KB_KEY_W) / 2, gy = (KB_PITCH_Y - KB_KEY_H) / 2;
-    // Under the exit's columns the last row stops at its drawn bottom, ceding
-    // its 3 px gutter so the exit can start higher (see KB_EXIT_Y).
-    int gyb = (ky >= KB_Y + (KB_ROWS - 1) * KB_PITCH_Y && x >= NAV_BACK_X && x < NAV_BACK_X + NAV_BACK_W) ? 0 : gy;
+    // The last row stops at its drawn bottom (y 388), ceding its 3 px gutter
+    // so the exit strip can start at 394 with a 6 px dead band (see KB_EXIT_Y).
+    // v13e: the strip runs the full width, so every column cedes it -- the
+    // old overlap between this row's cells and BACK's x 167..299 rect is gone.
+    int gyb = (ky >= KB_Y + (KB_ROWS - 1) * KB_PITCH_Y) ? 0 : gy;
     if (x >= kx - gx && x < kx + kw + gx && y >= ky - gy && y < ky + kh + gyb) return i;
   }
   return -1;
@@ -9178,10 +11839,14 @@ int uiKbKeyAt(int x, int y) {
 // never lands off the glass. The glass leaves 69 px at the centre (394..462);
 // 94 would need the key rows moved up.
 #define KB_EXIT_Y 394
-#define KB_EXIT_DY 402               // the drawn pill, centred in the band
+// v13e (I2): the exit is the inside strip from y 394, full width; the hit
+// area is the band's box clipped to r 229 (uiKbCancelAt), the drawn rect is
+// the "v BACK" label's pill.
+int uiKbExitTop() { return KB_EXIT_Y; }
+void uiNavBackLabelRect(int *x, int *y, int *w, int *h);
 void uiKbCancelRect(int *x, int *y, int *w, int *h, bool hitArea) {
-  if (hitArea) { *x = NAV_BACK_X; *w = NAV_BACK_W; *y = KB_EXIT_Y; *h = 466 - KB_EXIT_Y; }
-  else { *x = CX - NAV_BACK_DW / 2; *w = NAV_BACK_DW; *y = KB_EXIT_DY; *h = NAV_BACK_DH; }
+  if (hitArea) { *x = 0; *w = 466; *y = KB_EXIT_Y; *h = 466 - KB_EXIT_Y; }
+  else uiNavBackLabelRect(x, y, w, h);
 }
 bool uiKbCancelAt(int x, int y) {
   int rx, ry, rw, rh; uiKbCancelRect(&rx, &ry, &rw, &rh, true);
@@ -9219,7 +11884,9 @@ void renderKeyboard() {
   for (int i = 0; i < KB_KEY_COUNT; i++) {
     int x, y, w, h; uiKbKeyRect(i, &x, &y, &w, &h);
     bool special = (i >= 28);
-    gfx->fillRoundRect(x, y, w, h, 6, special ? UI_BAR_WARN : UI_WHITE);
+    // OK is "go", so it is green like every other go (YES, FIGHT, settime's
+    // OK); the delete key keeps the warning orange (v13d)
+    gfx->fillRoundRect(x, y, w, h, 6, uiKbKeyFill(i));
     gfx->drawRoundRect(x, y, w, h, 6, UI_INK);
     gfx->setTextColor(UI_INK);
     gfx->setTextSize(2);
@@ -9232,10 +11899,12 @@ void renderKeyboard() {
       gfx->print(lab);
     }
   }
-  uiDrawBackPillAt(KB_EXIT_DY);   // the same pill as every other exit
+  uiDrawInsideStrip();   // v13e: the same strip as every other way out
   uiDrawNavHint();   // "Finish here first", when back was refused (v11)
   gfx->flush();
 }
+
+uint16_t uiKbKeyFill(int i) { return i == 29 ? UI_BAR_OK : i == 28 ? UI_BAR_WARN : UI_WHITE; }
 
 void keyboardTap(int16_t x, int16_t y) {
   if (uiKbCancelAt(x, y)) {
@@ -9320,28 +11989,241 @@ void drawThumbFit(const uint8_t *b, int cx, int cy, int maxW, int maxH, bool sil
     }
 }
 
+// v13: the Pokedex grid. The 3x3 used to draw each 40 px thumbnail canvas at
+// 2x in an 88 px cell, so a creature's DRAWN pixels were 20-50 px of it: a board
+// photo showed small black blobs in the middle 55% of the glass. Now the cells
+// fill the content lane between the side tabs (x 95..371) and each creature is
+// scaled by its own drawn box to fill the cell (v13: fractional, per sprite),
+// so every creature is the same size whatever its native sprite size.
+#define DEXG_CW 92                         // 3 x 92 = 276: x 95..371, clear of both 94 px tab bands
+#define DEXG_CH 94                         // 3 x 94 = 282: y 64..346, under the title
+#define DEXG_X (CX - DEXG_CW * GAL_COLS / 2)
+#define DEXG_Y 64
+#define DEXG_PAD 4                         // the sprite's margin inside its cell
+// v13b (Brian: "too big ... somewhere between", and no white tile): each
+// creature's drawn long side is DEXG_SPR px (it was 60, then 84), standing on
+// a line DEXG_FOOT px above the cell's bottom; a caught one stands on a ground
+// shadow, straight on the cream page
+#define DEXG_SPR 72
+#define DEXG_FOOT 12
+int dexgFoot() { return DEXG_FOOT; }   // v13k: the box's shelves stand creatures the dex grid's way
+#define DEXG_SIL C565(0x5a, 0x60, 0x70)    // an unseen creature: soft slate, not a black blob
+// v13i: the four Pokedex states, told apart without reading (FireRed/HGSS's
+// seen vs owned, on the v13b grid):
+//   unseen  the slate silhouette with an ink rim, nothing else (unchanged)
+//   seen    a solid ink shape, a little smaller, its NAME under it
+//   caught  colour, standing on a ground shadow (the v13b caught look)
+//   raised  caught, plus a gold star top-left of the cell
+// Shiny keeps its own mark, top-right. Value steps: slate 0x5a6070 -> ink
+// 0x1c1820 -> colour, so unseen and seen differ by darkness before the name.
+#define DEXG_NAME_H 22   // the seen name's band at the bottom of a cell (16 px glyphs + gap)
+#define DEXG_STAR_R 9    // the raised star, centred DEXG_STAR_R + 3 in from the cell's corner
+enum { DEXC_COLOUR = 0, DEXC_UNSEEN = 1, DEXC_SEEN = 2 };
+// What one species shows as on the grid and its card (v13i).
+enum DexShow : uint8_t { DEXS_UNSEEN, DEXS_SEEN, DEXS_CAUGHT, DEXS_RAISED };
+uint8_t dexShowOf(int16_t dex) {   // a DexShow; uint8_t so the generated prototypes need no enum
+  if (pet.isRegistered(dex)) return DEXS_RAISED;
+  if (pet.isCaught(dex)) return DEXS_CAUGHT;
+  if (pet.isSeen(dex)) return DEXS_SEEN;
+  return DEXS_UNSEEN;
+}
+void uiDexCellRect(int i, int *x, int *y, int *w, int *h) {
+  *x = DEXG_X + (i % GAL_COLS) * DEXG_CW; *y = DEXG_Y + (i / GAL_COLS) * DEXG_CH;
+  *w = DEXG_CW; *h = DEXG_CH;
+}
+// Every creature at the same size in its cell, whatever its native size (v13,
+// Brian's note: ELLO's own sprite is smaller than the pack's, so one integer
+// scale drew it small). The drawn box's long side is scaled to DEXG_SPR (never
+// past the cell less DEXG_PAD each side) -- a fractional, nearest-neighbour
+// scale, in 1/256ths.
+// Returns that scale and the drawn box, for tests, so they measure, never
+// restate.
+int uiThumbCellScale(const uint8_t *b, int w, int h, int *bw, int *bh) {
+  uint8_t tw = b[0], th = b[1], n = b[2];
+  const uint8_t *d = b + 3 + n * 2;
+  int l = tw, t = th, r = -1, bt = -1;
+  for (int yy = 0; yy < th; yy++)
+    for (int xx = 0; xx < tw; xx++)
+      if (d[yy * tw + xx] != 0xFF) {
+        if (xx < l) l = xx; if (xx > r) r = xx; if (yy < t) t = yy; if (yy > bt) bt = yy;
+      }
+  if (r < 0) { if (bw) *bw = 0; if (bh) *bh = 0; return 0; }
+  int sw = r - l + 1, sh = bt - t + 1;
+  int lim = std::min(DEXG_SPR, std::min(w, h) - 2 * DEXG_PAD);
+  int s = lim * 256 / std::max(sw, sh);
+  if (bw) *bw = (sw * s + 128) >> 8;
+  if (bh) *bh = (sh * s + 128) >> 8;
+  return s;
+}
+// A thumbnail centred across a cell by its drawn pixels, at uiThumbCellScale(),
+// its feet on the cell's ground line (DEXG_FOOT above the bottom).
+// mode DEXC_UNSEEN: the unseen silhouette -- a soft slate body with an ink rim,
+// so the shape still reads instead of a solid blob. DEXC_SEEN (v13i): the
+// whole shape in ink, a darker step than unseen. Each output row goes out as
+// runs of one colour (gfx->fillRect, so fbOp sees every write).
+void drawThumbCell(const uint8_t *b, int x, int y, int w, int h, int mode) {
+  const bool sil = mode == DEXC_UNSEEN;
+  uint8_t tw = b[0], th = b[1], n = b[2];
+  const uint8_t *pal = b + 3;
+  const uint8_t *d = pal + n * 2;
+  int l = tw, t = th, r = -1, bt = -1;
+  for (int yy = 0; yy < th; yy++)
+    for (int xx = 0; xx < tw; xx++)
+      if (d[yy * tw + xx] != 0xFF) {
+        if (xx < l) l = xx; if (xx > r) r = xx; if (yy < t) t = yy; if (yy > bt) bt = yy;
+      }
+  if (r < 0) return;
+  int bw, bh;
+  uiThumbCellScale(b, w, h, &bw, &bh);
+  if (bw < 1 || bh < 1) return;
+  int sw = r - l + 1, sh = bt - t + 1;
+  int ox = x + (w - bw) / 2, oy = std::max(y + DEXG_PAD, y + h - DEXG_FOOT - bh);
+  auto colAt = [&](int xx, int yy) -> int32_t {
+    uint8_t idx = d[yy * tw + xx];
+    if (idx == 0xFF) return -1;
+    if (mode == DEXC_SEEN) return INK_K;
+    if (sil) {
+      bool edge = xx == 0 || yy == 0 || xx == tw - 1 || yy == th - 1 ||
+                  d[yy * tw + xx - 1] == 0xFF || d[yy * tw + xx + 1] == 0xFF ||
+                  d[(yy - 1) * tw + xx] == 0xFF || d[(yy + 1) * tw + xx] == 0xFF;
+      return edge ? INK_K : DEXG_SIL;
+    }
+    return (int32_t)(uint16_t)(pal[idx * 2] | (pal[idx * 2 + 1] << 8));
+  };
+  for (int dy = 0; dy < bh; dy++) {
+    int sy = t + dy * sh / bh;
+    int dx = 0;
+    while (dx < bw) {
+      int32_t c = colAt(l + dx * sw / bw, sy);
+      int run = 1;
+      while (dx + run < bw && colAt(l + (dx + run) * sw / bw, sy) == c) run++;
+      if (c >= 0) gfx->fillRect(ox + dx, oy + dy, run, 1, (uint16_t)c);
+      dx += run;
+    }
+  }
+}
+
+// v13: the dex card (Brian's notes). The creature at the HOME screen's size
+// (petFitFor(), the same scale function, about 190 px for ELLO), standing on
+// a ground shadow, under a size-3 title; below it a short info block from the
+// dex table only: type chips, region (plus a ball when caught), and what it
+// evolves into. The firmware has no height, weight or catch count, so the card
+// shows none of those. v13i: a SEEN card names the creature (title, region,
+// number) over an ink silhouette, its types and evolution "???"; an unseen
+// one is the slate silhouette and "???"; a raised one adds the gold star.
+#define DEXD_TITLE_Y 40
+#define DEXD_TITLE_TS 2   // v13j: the card title is size 2 for every name
+#define DEXD_GY 258        // the creature's ground: home's 192 px of headroom under the title
+#define DEXD_TYPES_Y 276   // the type chips, 24 px tall
+#define DEXD_SHADOW_RX 50  // the ground shadow's widest: its last row is y 267, 8 px above the chips
+#define DEXD_REGION_Y 314  // the region and the caught ball (a 34 px disc)
+#define DEXD_EVO_Y 348     // "Lv.16 > CHARMELEON"
+static int dexCardScale(const PmdMon &m) { return petFitFor(m).s; }
+int uiDexCardScale() { return galleryPmd.loaded ? dexCardScale(galleryPmd) : 0; }
+// the home screen's own scale for m, so a test can hold the card to it
+int uiHomeScaleOf(PmdMon &m) { return petFitFor(m).s; }
+static uint8_t dexHomeRegion(int16_t dex) {
+  uint8_t r = regionOfDex(dex);
+  // the species after the national dex (ELLO's line) live on the custom region's pages
+  return (r == REGION_ALL && dex >= DEX_CUSTOM_LO) ? DEX_CUSTOM_REGION : r;
+}
+static void dexTypeChips(const DexEntry &d, int y) {
+  uint8_t ts[2] = { d.type1, d.type2 };
+  int n = d.type2 == T_NONE ? 1 : 2, w[2], total = 0;
+  for (int i = 0; i < n; i++) { w[i] = (int)strlen(typeName(ts[i])) * 12 + 18; total += w[i]; }
+  total += (n - 1) * 8;
+  int x = CX - total / 2;
+  for (int i = 0; i < n; i++) {
+    gfx->fillRoundRect(x, y, w[i], 24, 12, typeColor(ts[i]));
+    // whichever of ink and white reads better on this fill (WATER's blue was
+    // 3.0:1 under the light/dark table's white)
+    uint16_t f = typeColor(ts[i]);
+    gfx->setTextColor(contrast565(UI_WHITE, f) > contrast565(UI_INK, f) ? UI_WHITE : UI_INK);
+    gfx->setTextSize(2);
+    gfx->setCursor(x + 9, y + 5);
+    gfx->print(typeName(ts[i]));
+    x += w[i] + 8;
+  }
+}
+static void dexInfoBlock(int16_t dex, uint8_t st) {
+  const DexEntry &d = DEX_TBL[dex];
+  const bool reg = st >= DEXS_CAUGHT;
+  if (reg) dexTypeChips(d, DEXD_TYPES_Y);
+  else if (st == DEXS_SEEN) {    // types unknown: one "???" where the chips go
+    gfx->setTextColor(UI_INK_SOFT);
+    gfx->setTextSize(2);
+    gfx->setCursor(CX - 3 * 6, DEXD_TYPES_Y + 5);
+    gfx->print("???");
+  }
+  // the region, then a capture ball when caught, then the star when raised
+  const char *rn = REGIONS[dexHomeRegion(dex) % REGION_COUNT].name;
+  const int starW = 2 * DEXG_STAR_R + 8;
+  int tw = (int)strlen(rn) * 12 - 2, iw = reg ? 2 * ITEM_DISC_R + 8 : 0;
+  if (st == DEXS_RAISED) iw += starW;
+  int x = CX - (tw + iw) / 2;
+  gfx->setTextColor(UI_INK);
+  gfx->setTextSize(2);
+  gfx->setCursor(x, DEXD_REGION_Y);
+  gfx->print(rn);
+  if (reg) drawItemIcon(IT_POKEBALL, x + tw + 8 + ITEM_DISC_R, DEXD_REGION_Y + 7);
+  if (st == DEXS_RAISED) wildStar(x + tw + 8 + 2 * ITEM_DISC_R + 8 + DEXG_STAR_R, DEXD_REGION_Y + 7, DEXG_STAR_R);
+  // what it becomes; a form not yet caught stays a "???", and a creature only
+  // seen keeps its whole line hidden
+  if (st == DEXS_SEEN && d.evolvesTo) {
+    gfx->setTextColor(UI_INK_SOFT);
+    gfx->setTextSize(2);
+    gfx->setCursor(CX - 5 * 6, DEXD_EVO_Y);
+    gfx->print("> ???");
+  }
+  if (reg && d.evolvesTo) {
+    char ev[32];
+    const char *to = pet.isCaught(d.evolvesTo) ? DEX_TBL[d.evolvesTo].name : "???";
+    if (d.evolveLevel) snprintf(ev, sizeof(ev), "Lv.%u > %s", d.evolveLevel, to);
+    else snprintf(ev, sizeof(ev), "> %s", to);
+    gfx->setTextColor(UI_INK_SOFT);
+    gfx->setCursor(CX - (int)strlen(ev) * 6, DEXD_EVO_Y);
+    gfx->print(ev);
+  }
+}
+
 void renderGallery() {
   if (galleryDetail) {  // vista detalle: se redibuja siempre (animada)
     gfx->fillScreen(RGB565_BLACK);
     gfx->fillCircle(CX, CY, 231, UI_BG_DAY);
     const DexEntry &d = DEX_TBL[galleryDetail];
-    bool reg = pet.isRegistered(galleryDetail);
+    const uint8_t st = dexShowOf(galleryDetail);
+    bool reg = st >= DEXS_CAUGHT;
     char head[24];
     snprintf(head, sizeof(head), "N.%03d %s%s", galleryDetail,
-             pet.isShinyRegistered(galleryDetail) ? "*" : "", reg ? d.name : "???");
+             pet.isShinyRegistered(galleryDetail) ? "*" : "", st >= DEXS_SEEN ? d.name : "???");
     gfx->setTextColor(reg ? readableOn(d.accent, UI_BG_DAY, 4.5f) : UI_INK);
     int glen = strlen(head);
-    int gts = (glen <= 13) ? 3 : 2;  // auto-encoge nombres largos (no caben a t3)
-    gfx->setTextSize(gts);
-    gfx->setCursor(CX - glen * (gts == 3 ? 9 : 6), gts == 3 ? 56 : 60);
+    // v13j: one size on every card. It used to be 3 for a name that fit and 2
+    // for a long one, so the seen and caught cards of one line disagreed
+    // (VENUSAUR 2, IVYSAUR 3). The longest title ("N.NNN *" + 12 letters,
+    // 228 px) fits only at 2: the chord at y 40 is about 260 px.
+    gfx->setTextSize(DEXD_TITLE_TS);
+    gfx->setCursor(CX - glen * 3 * DEXD_TITLE_TS, DEXD_TITLE_Y + 4);
     gfx->print(head);
     if (galleryPmd.loaded) {
       // animado y a color si esta registrado; silueta estatica si no (estilo "?")
-      drawPmdActM(galleryPmd, PMD_IDLE, CX, 300, reg ? millis() : 0, true, !reg, 6, -999);
+      int ds = dexCardScale(galleryPmd);
+      const PetFit &pf = petFitFor(galleryPmd);
+      // standing on the ground, as on the home screen (uiGroundShadow): a
+      // caught creature only -- a silhouette is a "?" and casts nothing
+      // (rx at most 70: its 14 px half-height ends above the type chips)
+      // rx <= 50 keeps the ellipse (ry = rx/5) >= 8 px clear of the type chips
+      if (reg) uiGroundShadow(CX, DEXD_GY, std::min(DEXD_SHADOW_RX, (pf.right - pf.left) * 2 / 5), 0, 465);
+      // v13i: seen is the ink silhouette; unseen the grid's slate, one step
+      // lighter, so the card and its grid cell agree
+      if (st == DEXS_UNSEEN) gPmdAtSilCol = DEXG_SIL;
+      drawPmdAtScale(galleryPmd, PMD_IDLE, CX, DEXD_GY, reg ? millis() : 0, true, !reg, ds);
+      gPmdAtSilCol = INK_K;
     } else {
       const uint8_t *t = thumbs.get(galleryDetail);
       if (t) drawThumb(t, CX - GAL_CELL, 135, 4, !reg);
     }
+    dexInfoBlock(galleryDetail, st);
     uiChrome();   // BACK is the pill now (v11), not a "tap: back" line
     gfx->flush();
     return;
@@ -9368,14 +12250,33 @@ void renderGallery() {
       int16_t dex = regionDexAt(galleryRegion % GAL_REGIONS,
                                 galleryPage * GAL_PER_PAGE + r * GAL_COLS + c);
       if (!dex) break;
-      int x = GAL_X + c * GAL_CELL, y = GAL_Y + r * GAL_CELL;
+      int x, y, cw, ch;
+      uiDexCellRect(r * GAL_COLS + c, &x, &y, &cw, &ch);
       const uint8_t *t = thumbs.get(dex);
-      if (t) {
-        drawThumb(t, x, y, 2, !pet.isRegistered(dex));
+      const uint8_t st = dexShowOf(dex);
+      bool reg = st >= DEXS_CAUGHT;
+      // v13b: no tile. A caught creature is in colour and stands on a ground
+      // shadow; an unseen one is a bare slate silhouette -- two cues, colour
+      // and the shadow, not one. v13i adds seen (ink, named) and raised (star):
+      // see DEXG_NAME_H.
+      if (reg && t) {
+        int bw, bh; uiThumbCellScale(t, cw, ch, &bw, &bh);
+        uiGroundShadow(x + cw / 2, y + ch - DEXG_FOOT, std::max(14, std::min(34, bw * 2 / 5)), x, x + cw - 1);
+      }
+      if (st == DEXS_SEEN) {
+        // the name band comes out of the cell's bottom; the shape stands above it
+        if (t) drawThumbCell(t, x, y, cw, ch - DEXG_NAME_H, DEXC_SEEN);
+        const char *nm = DEX_TBL[dex].name;
+        int n = (int)strlen(nm), step = fitStep(n, cw - 6);
+        gfx->setTextColor(UI_INK);
+        printFit(nm, x + (cw - fitInk(n, step)) / 2, y + ch - DEXG_NAME_H + 2, step);
+      } else if (t) {
+        drawThumbCell(t, x, y, cw, ch, reg ? DEXC_COLOUR : DEXC_UNSEEN);
+        if (st == DEXS_RAISED) wildStar(x + DEXG_STAR_R + 3, y + DEXG_STAR_R + 3, DEXG_STAR_R);
         if (pet.isShinyRegistered(dex)) {
           gfx->setTextColor(UI_TEXT_WARN);
           gfx->setTextSize(2);
-          gfx->setCursor(x + GAL_CELL - 18, y + 4);
+          gfx->setCursor(x + cw - 20, y + 8);
           gfx->print("*");
         }
       } else {
@@ -9383,20 +12284,14 @@ void renderGallery() {
         snprintf(num, sizeof(num), "%d", dex);
         gfx->setTextColor(UI_INK_SOFT);
         gfx->setTextSize(2);
-        gfx->setCursor(x + GAL_CELL / 2 - (int)strlen(num) * 6, y + GAL_CELL / 2 - 8);
+        gfx->setCursor(x + cw / 2 - (int)strlen(num) * 6, y + ch / 2 - 8);
         gfx->print(num);
       }
     }
   }
-  // A page number, not a row of dots. 25 dots do not fit across the bottom of
-  // a round panel -- the chord at that height is only ~228 px -- and counting
-  // them to find where you are is worse than reading the number.
-  char pg[12];
-  snprintf(pg, sizeof(pg), "%d/%d", galleryPage + 1, (int)GAL_PAGES);
-  gfx->setTextColor(UI_INK_SOFT);
-  gfx->setTextSize(2);
-  gfx->setCursor(CX - (int)strlen(pg) * 6, GAL_Y + GAL_CELL * GAL_COLS + 2);
-  gfx->print(pg);
+  // v13k R1: the side tabs say where they go (n/N), so the "1/18" under
+  // the grid went with the rim arc it captioned
+  uiDrawRimPageTabs();
   uiChrome();
   gfx->flush();
 }
@@ -9404,8 +12299,9 @@ void renderGallery() {
 void galleryTap(int16_t x, int16_t y) {
   // The detail view and the header no longer exit on a tap (v11): BACK does.
   if (galleryDetail) return;
-  int c = (x - GAL_X) / GAL_CELL, r = (y - GAL_Y) / GAL_CELL;
-  if (x < GAL_X || y < GAL_Y || c >= GAL_COLS || r >= GAL_COLS) return;
+  if (int dir = uiPagerTabAt(x, y)) { uiPageBy(dir, true); return; }   // R1 tabs (wrap)
+  int c = (x - DEXG_X) / DEXG_CW, r = (y - DEXG_Y) / DEXG_CH;
+  if (x < DEXG_X || y < DEXG_Y || c >= GAL_COLS || r >= GAL_COLS) return;
   int16_t dex = regionDexAt(galleryRegion % GAL_REGIONS,
                             galleryPage * GAL_PER_PAGE + r * GAL_COLS + c);
   if (!dex) return;
@@ -9427,6 +12323,7 @@ void galleryTap(int16_t x, int16_t y) {
 #define BAT_GAP 5         // icon to text
 #define BAT_TEXT_SIZE 2   // 12 px per character, 14 px of glyph
 #define BAT_TEXT_Y 11     // centres the 14 px glyph on the 11 px icon
+#define UI_BOLT 0xFEC9        // #ffd94a, the charging bolt
 #define SAVE_WARN_W 13
 #define SAVE_WARN_GAP 8
 
@@ -9436,17 +12333,47 @@ void uiBatteryText(int pc, char *out, size_t n) {
   else snprintf(out, n, "%d%%", pc > 100 ? 100 : pc);
 }
 
-// The whole group, icon plus text: left edge, top, width and height.
-void uiBatteryBox(int *x, int *y, int *w, int *h) {
+// v13q: while it charges, the gauge shows a CHARGING STATE, not a number.
+// The AXP2101's fuel gauge reads high on the charger (the cell's voltage
+// rises under charge current), so "87%" overstated, and the old 7 px bolt
+// inside the 11 px icon was too small to see. Now the icon is an empty
+// outline and a big outlined bolt stands where the number was; the number
+// comes back when the charger stops ("done", or unplugged). Display only:
+// pwrPoll()/refreshPower() and the charger settings are untouched.
+#define BAT_BOLT_W 16     // the bolt's 14 px plus a 1 px ink outline each side
+#define BAT_BOLT_H 22     // 20 px plus the outline: the plate's full height
+bool uiBatteryChargeShown() { return batPercent() >= 0 && batCharging(); }
+// the width of what follows the icon: the bolt, or the inked text
+static int uiBatteryTailW() {
+  if (uiBatteryChargeShown()) return BAT_BOLT_W;
   char t[8];
   uiBatteryText(batPercent(), t, sizeof(t));
   // each glyph cell is 6 columns with a blank last one: the inked width drops it
-  int tw = (int)strlen(t) * 6 * BAT_TEXT_SIZE - BAT_TEXT_SIZE;
+  return (int)strlen(t) * 6 * BAT_TEXT_SIZE - BAT_TEXT_SIZE;
+}
+// The bolt's box (outline included), for the draw and the tests.
+void uiBatteryBoltRect(int *x, int *y, int *w, int *h) {
+  int gx, gy, gw, gh; uiBatteryBox(&gx, &gy, &gw, &gh);
+  *x = gx + BAT_W + 3 + BAT_GAP; *y = BAT_TEXT_Y - 4; *w = BAT_BOLT_W; *h = BAT_BOLT_H;
+}
+
+// The whole group, icon plus text: left edge, top, width and height.
+void uiBatteryBox(int *x, int *y, int *w, int *h) {
+  int tw = uiBatteryTailW();
   int total = BAT_W + 3 + BAT_GAP + tw;
   *x = CX - total / 2;
   *y = BAT_TEXT_Y;
   *w = total;
   *h = 8 * BAT_TEXT_SIZE;
+}
+
+// The battery's plate: the icon and the text, 6 px of pad (v13p: one answer
+// for the draw and the streak's tests).
+void uiBatteryPlateRect(int *x, int *y, int *w, int *h) {
+  int gx, gy, gw, gh;
+  uiBatteryBox(&gx, &gy, &gw, &gh);
+  int tx = gx + BAT_W + 3 + BAT_GAP;
+  *x = gx - 6; *y = BAT_TEXT_Y - 4; *w = tx + uiBatteryTailW() + 6 - (gx - 6); *h = 7 * BAT_TEXT_SIZE + 8;
 }
 
 // The save warning's box, just left of the battery group.
@@ -9458,34 +12385,48 @@ void uiSaveWarnBox(int *x, int *y, int *w, int *h) {
   *y = BAT_Y - 1;
 }
 
+// How wide the battery icon's fill is at a PMU level: one answer for the
+// charging and the plain icon, and for tests. No cell (pc < 0): no fill.
+int uiBatteryFillW(int pc) {
+  if (pc <= 0) return 0;
+  return (BAT_W - 4) * (pc > 100 ? 100 : pc) / 100;
+}
+void uiBatteryIconRect(int *x, int *y, int *w, int *h) {   // the outline, without its terminal
+  int gx, gy, gw, gh; uiBatteryBox(&gx, &gy, &gw, &gh);
+  *x = gx; *y = BAT_Y; *w = BAT_W; *h = BAT_H;
+}
 void drawBattery() {
   int pc = batPercent();
-  bool charging = pc >= 0 && batCharging();
+  bool charging = uiBatteryChargeShown();
   uint16_t col = pc < 0 ? inkColor()            // no cell: outline and "--"
-                 : charging ? UI_BAR_OK
+                 : charging ? inkColor()        // v13q: the bolt carries the colour
                  : (pc >= 40) ? inkColor()
                  : (pc >= 15) ? UI_BAR_WARN
                               : UI_BAR_BAD;
   int gx, gy, gw, gh;
   uiBatteryBox(&gx, &gy, &gw, &gh);
   int x = gx, y = BAT_Y, w = BAT_W, h = BAT_H;
-  {
-    char tt[8];
-    uiBatteryText(pc, tt, sizeof(tt));
-    int tx = x + w + 3 + BAT_GAP, n = (int)strlen(tt);
-    uiPlate(x - 6, BAT_TEXT_Y - 4, tx + n * 12 - 2 + 6 - (x - 6), 7 * BAT_TEXT_SIZE + 8, col);
-  }
+  { int px, py, pw, ph; uiBatteryPlateRect(&px, &py, &pw, &ph); uiPlate(px, py, pw, ph, col); }
   gfx->drawRoundRect(x, y, w, h, 2, col);
   gfx->fillRect(x + w, y + 3, 3, 5, col);  // borne
+  // The fill is the PMU's own level, charging or not (v13q round 2, G1): an
+  // empty outline beside the bolt read as "flat" to a child. No NUMBER while
+  // charging still (the gauge reads high there), and no guessed level either.
+  int fw = uiBatteryFillW(pc);
+  if (fw > 0) gfx->fillRect(x + 2, y + 2, fw, h - 4, col);
   if (charging) {
-    // rayo de carga (zigzag) en vez de la barra de nivel
-    uint16_t bolt = C565(0xff, 0xd9, 0x4a);
-    int bx = x + w / 2;
-    gfx->fillTriangle(bx + 3, y + 1, bx - 4, y + 6, bx + 1, y + 6, bolt);
-    gfx->fillTriangle(bx - 1, y + 5, bx + 4, y + 5, bx - 3, y + 10, bolt);
-  } else if (pc > 0) {
-    int fw = (w - 4) * (pc > 100 ? 100 : pc) / 100;
-    if (fw > 0) gfx->fillRect(x + 2, y + 2, fw, h - 4, col);
+    // a big yellow bolt, outlined in ink so it reads on any scene or plate
+    int bx, by, bw, bh; uiBatteryBoltRect(&bx, &by, &bw, &bh);
+    bx += 1; by += 1;                      // the 14 x 20 bolt inside its outline
+    for (int dy = -1; dy <= 1; dy++)
+      for (int dx = -1; dx <= 1; dx++) {
+        if (!dx && !dy) continue;
+        gfx->fillTriangle(bx + 11 + dx, by + dy, bx + dx, by + 12 + dy, bx + 9 + dx, by + 12 + dy, inkColor());
+        gfx->fillTriangle(bx + 5 + dx, by + 8 + dy, bx + 14 + dx, by + 8 + dy, bx + 3 + dx, by + 20 + dy, inkColor());
+      }
+    gfx->fillTriangle(bx + 11, by, bx, by + 12, bx + 9, by + 12, UI_BOLT);
+    gfx->fillTriangle(bx + 5, by + 8, bx + 14, by + 8, bx + 3, by + 20, UI_BOLT);
+    return;
   }
   char t[8];
   uiBatteryText(pc, t, sizeof(t));
@@ -9518,7 +12459,7 @@ void drawSaveWarning() {
 bool evoRevealPending() { return pet.evolving() && evoPmd.loaded && pet.evolveT() < 0.9f; }
 
 void mainTitle(char *out, size_t n) {
-  if (pet.isEgg()) { snprintf(out, n, "%s", T(S_EGG_HDR)); return; }
+  if (pet.isEgg()) { out[0] = 0; return; }   // v13f: no top title; the strip says EGG (uiNavStripName)
   if (pet.ceremony) { snprintf(out, n, "%s", DEX_TBL[pet.speciesId].name); return; }
   int16_t shown = evoRevealPending() ? evoPmd.dex : pet.speciesId;
   const char *base = pet.nick[0] ? pet.nick : DEX_TBL[shown].name;
@@ -9582,7 +12523,7 @@ static void drawHeaderTitle(const char *name, uint16_t color) {
 void drawHeader(const char *name, uint16_t nameColor, const char *msg) {
   drawBattery();
   drawSaveWarning();
-  drawHeaderTitle(name, nameColor);
+  if (*name) drawHeaderTitle(name, nameColor);   // v13f: the egg has none -- the strip names it
   if (gHeaderMenuGlyph) drawMenuGlyph(nameColor);
   if (*msg) uiPlateText(CX - (int)strlen(msg) * 6, 90, (int)strlen(msg), 2, inkColor());
   gfx->setTextColor(inkColor());
@@ -9759,22 +12700,22 @@ static int wrapLines2(const char *t, int w, int maxLines) {
   return n;
 }
 
-// A dialog button's label: size 3 when it fits; else size 2 on one line, or
-// wrapped at spaces (KEEP FORM, STAY TOGETHER); a single long word
-// (EVOLUCIONAR) is set on an 11 px pitch. Always >= 6 px inside the button.
+// A dialog button (v13: the design system's pill -- BACK's and the creature
+// sheet's shape, round ends and a 2 px ink rim -- not a 1 px-rimmed box with
+// size-3 type). The pill is DLG_BTN_DH tall, centred in its UI_TAP_FINGER hit
+// rect, which does not change. Its label is size 2 on one line, or wrapped at
+// spaces (KEEP FORM, STAY TOGETHER); a single long word (EVOLUCIONAR) is set
+// on an 11 px pitch. Always >= 6 px inside the straight part of the pill.
 #define DLG_LBL_PAD 6
+#define DLG_BTN_DH 60
 static void drawDialogButton(int x, int y, int w, int h, const char *label, uint16_t fill, uint16_t ink) {
-  gfx->fillRoundRect(x, y, w, h, 18, fill);
-  gfx->drawRoundRect(x, y, w, h, 18, UI_INK);
+  int dy = y + (h - DLG_BTN_DH) / 2, r = DLG_BTN_DH / 2;
+  gfx->fillRoundRect(x, dy, w, DLG_BTN_DH, r, fill);
+  gfx->drawRoundRect(x, dy, w, DLG_BTN_DH, r, UI_INK);
+  gfx->drawRoundRect(x + 1, dy + 1, w - 2, DLG_BTN_DH - 2, r - 1, UI_INK);
   gfx->setTextColor(ink);
   int n = (int)strlen(label), room = w - 2 * DLG_LBL_PAD;
   int cx = x + w / 2, cy = y + h / 2;
-  if (n * 18 - 3 <= room) {
-    gfx->setTextSize(3);
-    gfx->setCursor(cx - n * 9, cy - 12);
-    gfx->print(label);
-    return;
-  }
   gfx->setTextSize(2);
   if (n * 12 - 2 <= room) {
     gfx->setCursor(cx - n * 6, cy - 8);
@@ -9801,6 +12742,10 @@ static void drawDialogButton(int x, int y, int w, int h, const char *label, uint
 #define DLG_W 354
 #define DLG_H 296
 #define DLG_TEXT_W 300
+// A picture over the question (the Mart's item): its height plus the gap
+// under it, set by the caller for one drawDialog(); drawDialog centres the
+// picture and the words together and says where the picture's top went.
+int gDlgPictureH = 0, gDlgPictureY = 0;
 // The shared body: scrim, panel, question, what it costs, two buttons.
 // ONE colour, ONE meaning (v11c): the action is green, or red when it cannot
 // be undone (release, goodbye, retire, leaving a link fight); cancel / keep /
@@ -9815,10 +12760,23 @@ static uint16_t uiDialogInk(bool action, bool destructive) {
 void drawDialog(const char *q, const char *sub1, const char *sub2, uint16_t subCol,
                 int xAct, const char *act, int xCancel, const char *cancel, bool destructive) {
   uiScrim();
-  gfx->fillRoundRect(DLG_X, DLG_Y, DLG_W, DLG_H, 60, UI_WHITE);
+  // v13: the paper and rim every plate and pill uses (cream, 2 px of ink),
+  // not a white card with a hairline
+  gfx->fillRoundRect(DLG_X, DLG_Y, DLG_W, DLG_H, 60, UI_BG_DAY);
   gfx->drawRoundRect(DLG_X, DLG_Y, DLG_W, DLG_H, 60, UI_INK);
+  gfx->drawRoundRect(DLG_X + 1, DLG_Y + 1, DLG_W - 2, DLG_H - 2, 59, UI_INK);
   gfx->setTextColor(UI_INK);
-  int y = DLG_Y + 36;
+  // the words sit in the middle of the space above the buttons, not pinned
+  // to its top with an empty band under them
+  int bx1, bx2, by, bw, bh;
+  uiConfirmRects(&bx1, &bx2, &by, &bw, &bh);
+  int qn = wrapLines2(q, DLG_TEXT_W, 2), sn = wrapLines2(sub1, DLG_TEXT_W, 3) + wrapLines2(sub2, DLG_TEXT_W, 3);
+  int textH = gDlgPictureH + qn * 20 - 6 + (sn ? 8 + sn * 18 - 4 : 0);
+  int top = DLG_Y + 28, bot = by + (bh - DLG_BTN_DH) / 2 - 12;
+  int y = top + (bot - top - textH) / 2;
+  if (y < top) y = top;
+  gDlgPictureY = y;
+  y += gDlgPictureH;
   y += printWrapC(q, CX, y, 2, DLG_TEXT_W, 2, 20) * 20 + 8;
   if (sub1 || sub2) {
     // UI_BAR_BAD as text on white is 3.6:1; the text-weight red is not
@@ -9826,8 +12784,6 @@ void drawDialog(const char *q, const char *sub1, const char *sub2, uint16_t subC
     if (sub1) y += printWrapC(sub1, CX, y, 2, DLG_TEXT_W, 3, 18) * 18;
     if (sub2) printWrapC(sub2, CX, y, 2, DLG_TEXT_W, 3, 18);
   }
-  int bx1, bx2, by, bw, bh;
-  uiConfirmRects(&bx1, &bx2, &by, &bw, &bh);
   drawDialogButton(xAct, by, bw, bh, act, uiDialogFill(true, destructive), uiDialogInk(true, destructive));
   drawDialogButton(xCancel, by, bw, bh, cancel, uiDialogFill(false, destructive), uiDialogInk(false, destructive));
 }
@@ -9863,38 +12819,39 @@ void drawChoiceDialog() {
   drawConfirmPanel(q, sub1, sub2, UI_BAR_BAD, o1, o2, destructive);
 }
 
-// boton-CTA rojo y grande para evolucionar (pulsa para llamar la atencion)
+// boton-CTA verde para evolucionar, encima del bicho (v13g)
 void drawEvolveButton() {
   uint32_t now = millis();
-  // The beat is a ring that breathes inside the button: there is no glass
-  // left this low for the button itself to grow into.
+  // The beat is a ring that breathes inside the pill: the band it sits in
+  // (between the title and the creature) has no room for it to grow.
   bool beat = (now / 400) % 2;
-  // The graphic is inset 7 px a side and 3-4 px top and bottom inside its
-  // 150x44 hit area: 8 px of air above it to the care tiles and ~7 px to the
-  // glass at its lower corners (it was 5 and 4.8). The hit area keeps
-  // UI_TAP_MIN; a near miss still lands on it.
-  int x = EVO_BTN_X + 7, y = EVO_BTN_Y + 4, w = EVO_BTN_W - 14, h = EVO_BTN_H - 6;
-  // Green with ink, like the dialog's EVOLVE it opens: red is kept for what
-  // cannot be undone (v11c, one colour one meaning). The white outline keeps
-  // it standing out on the night sky.
-  gfx->fillRoundRect(x, y, w, h, 16, UI_BAR_OK);
-  gfx->drawRoundRect(x, y, w, h, 16, UI_WHITE);
-  gfx->drawRoundRect(x + 2, y + 2, w - 4, h - 4, 14, beat ? UI_INK : UI_BAR_OK);
+  // 150x30 at y 81..110, inside a 220 px wide hit area that runs from the
+  // title's plate down to the creature's head (uiEvolveButtonRect).
+  int x = EVO_PILL_X, y = EVO_PILL_Y, w = EVO_PILL_W, h = EVO_PILL_H, r = h / 2;
+  // Green with a 2 px ink rim: the dialog's EVOLVE pill it opens, in the same
+  // dress (red is kept for what cannot be undone, v11c). Up here it sits on the
+  // sky, not the tray: the v13f white outline vanished on the day sky, the ink
+  // rim holds it there, and the green fill holds it on the night sky.
+  gfx->fillRoundRect(x, y, w, h, r, UI_BAR_OK);
+  gfx->drawRoundRect(x, y, w, h, r, UI_INK);
+  gfx->drawRoundRect(x + 1, y + 1, w - 2, h - 2, r - 1, UI_INK);
+  gfx->drawRoundRect(x + 3, y + 3, w - 6, h - 6, r - 3, beat ? UI_WHITE : UI_BAR_OK);
   gfx->setTextColor(UI_INK);
   const char *t = T(S_EVO_TAP);
   int n = (int)strlen(t);
-  int sz = n * 18 <= w - 16 ? 3 : 2;
-  gfx->setTextSize(sz);
-  if (sz == 2 && n * 12 - 2 > w - 16) {
-    // one long word (EVOLUCIONAR): an 11 px pitch keeps 8 px inside the edge
+  // Always size 2: the title above is the screen's one size-3 line.
+  gfx->setTextSize(2);
+  int ty = y + (h - 14) / 2;
+  if (n * 12 - 2 > w - 16) {
+    // one long word: an 11 px pitch keeps 8 px inside the edge
     int gx = CX - (n * 11 - 1) / 2;
     for (int i = 0; i < n; i++) {
       char g[2] = { t[i], 0 };
-      gfx->setCursor(gx + i * 11, y + (h - 16) / 2);
+      gfx->setCursor(gx + i * 11, ty);
       gfx->print(g);
     }
   } else {
-    gfx->setCursor(CX - n * 3 * sz, y + (h - 8 * sz) / 2);
+    gfx->setCursor(CX - n * 6, ty);
     gfx->print(t);
   }
 }
@@ -10173,15 +13130,19 @@ void drawPmdActM(PmdMon &m, uint8_t actId, int cx, int groundY, uint32_t t, bool
 // of the panel's centre: an action frame (a hurt flinch, an attack) can reach
 // far above the idle pose, and on a round panel that is off the glass.
 void drawPmdActMR(PmdMon &m, uint8_t actId, int cx, int groundY, uint32_t t, bool loop, bool sil, uint8_t maxS, int minTop, int rLim) {
+  if (!m.acts[actId].frames) return;
+  drawPmdActS(m, actId, cx, groundY, t, loop, sil, pmdScaleFor(m, actId, groundY, maxS, minTop), rLim);
+}
+// The same at a scale the caller chose (the battle sizes its creatures itself).
+void drawPmdActS(PmdMon &m, uint8_t actId, int cx, int groundY, uint32_t t, bool loop, bool sil, uint8_t s, int rLim) {
   const PmdAct &a = m.acts[actId];
   if (!a.frames) return;
-  uint8_t s = pmdScaleFor(m, actId, groundY, maxS, minTop);
   uint8_t fi = pmdFrameAt(a, t, loop);
   const uint8_t *fr = a.data + (uint32_t)fi * a.w * a.h;
   // anclar por los pies (a.base), no por el alto del lienzo: asi las acciones
   // con padding distinto (Hurt, Eat...) quedan todas a la misma altura de suelo
   int x0 = cx - a.w * s / 2, y0 = groundY - (a.base ? a.base : a.h) * s;
-  { int fdx, fdy; uiGlassFit(fr, a.w, a.h, x0, y0, s, rLim, &fdx, &fdy); x0 += fdx; y0 += fdy; }
+  { int fdx, fdy; uiGlassFit(fr, a.w, a.h, x0, y0, s, rLim, &fdx, &fdy); x0 += fdx + gPmdPostDx; y0 += fdy; }
   // one fillRect per run of same-coloured pixels rather than per pixel (v12e):
   // the same pixels, a fraction of the calls into the library and the tracker
   for (int r = 0; r < a.h; r++) {
@@ -10189,9 +13150,9 @@ void drawPmdActMR(PmdMon &m, uint8_t actId, int cx, int groundY, uint32_t t, boo
     for (int c = 0; c < a.w;) {
       uint8_t idx = row[c];
       if (idx == 0xFF) { c++; continue; }
-      uint16_t col = sil ? INK_K : m.pal[idx];
+      uint16_t col = sil ? gPmdSilCol : m.pal[idx];
       int e = c + 1;
-      while (e < a.w && row[e] != 0xFF && (sil ? INK_K : m.pal[row[e]]) == col) e++;
+      while (e < a.w && row[e] != 0xFF && (sil ? gPmdSilCol : m.pal[row[e]]) == col) e++;
       gfx->fillRect(x0 + c * s, y0 + r * s, (e - c) * s, s, col);
       c = e;
     }
@@ -10206,29 +13167,46 @@ void behNext() {
   uint32_t now = millis();
   beh.t0 = now;
   int r = random(100);
-  if (r < 35 && (pmd.has(PMD_WALKL) || pmd.has(PMD_WALKR))) {
+  // v13l: the temperament (lifeTemper, from the IVs) moves this split. The
+  // random() calls are still exactly the ones the scheduler always made for
+  // this r, in the same order, so every other roll in the game draws the same
+  // numbers; a temperament that takes another branch draws what it needs from
+  // the feature's own generator. Shy keeps the old split.
+  // (Hop out of the plain flair: the PMD hop rises 126 px; Sit: it looks away.
+  // The energetic hop is played in place, at most LIFE_PET_HOP_MAX px.)
+  bool canWalk = pmd.has(PMD_WALKL) || pmd.has(PMD_WALKR);
+  static const uint8_t flair[] = { PMD_POSE, PMD_NOD, PMD_BREATH };
+  uint8_t pick[3], n = 0;
+  for (uint8_t f : flair)
+    if (pmd.has(f)) pick[n++] = f;
+  int was = (r < 35 && canWalk) ? 1 : (r < 60 && n) ? 2 : 0;
+  long v = was == 1 ? random(176) : was == 2 ? random(n) : random(3000);
+  uint8_t temper = lifeTemperNow();
+  LifeIdleSplit sp = lifeIdleSplit(temper);
+  uint8_t list[6], m = 0;
+  for (uint8_t i = 0; i < n; i++) list[m++] = pick[i];
+  if (temper == TEMPER_ENERGETIC && pmd.has(PMD_HOP)) list[m++] = PMD_HOP;
+  if (temper == TEMPER_PROUD && pmd.has(PMD_POSE)) { list[m++] = PMD_POSE; list[m++] = PMD_POSE; }
+  int nb = (r < sp.walk && canWalk) ? 1 : (r < sp.flair && m) ? 2 : (r >= sp.nap && pmd.has(PMD_SLEEP)) ? 3 : 0;
+  bool same = nb == was && m == n;
+  gTemperShown = !same;
+  if (nb == 1) {
     beh.mode = 1;  // paseo
-    beh.targetX = 150 + random(176);
+    beh.targetX = 150 + (same ? v : (long)(gLifeRng.next() % 176));
+    if (lifeVisitorOn() && beh.targetX > lifeVisitPetX()) beh.targetX = lifeVisitPetX();   // the visitor's side is its
     if (pmd.loaded) beh.targetX = petClampX(petFitFor(pmd), (int)beh.targetX);
     beh.until = now + 15000;
-  } else if (r < 60) {
-    // gesto aleatorio entre los disponibles
-    // (Hop fuera: salta demasiado alto; Sit fuera: mira hacia atras)
-    static const uint8_t flair[] = { PMD_POSE, PMD_NOD, PMD_BREATH };
-    uint8_t pick[3], n = 0;
-    for (uint8_t f : flair)
-      if (pmd.has(f)) pick[n++] = f;
-    if (n) {
-      beh.mode = 2;
-      beh.act = pick[random(n)];
-      beh.until = now + pmdActTotalMs(pmd.acts[beh.act]);
-      return;
-    }
-    beh.mode = 0;
-    beh.until = now + 2000 + random(3000);
+  } else if (nb == 2) {
+    beh.mode = 2;   // a gesture
+    beh.act = list[same ? v : (long)(gLifeRng.next() % m)];
+    beh.until = now + (beh.act == PMD_HOP ? lifeActLen(PMD_HOP, 2) : pmdActTotalMs(pmd.acts[beh.act]));
+  } else if (nb == 3) {
+    beh.mode = 0;   // lazy: a short nap that any tap ends
+    gNapUntil = now + LIFE_NAP_MIN_MS + gLifeRng.next() % (LIFE_NAP_MAX_MS - LIFE_NAP_MIN_MS + 1);
+    beh.until = gNapUntil;
   } else {
     beh.mode = 0;  // mirar al frente
-    beh.until = now + 2000 + random(3000);
+    beh.until = now + 2000 + (same ? v : (long)(gLifeRng.next() % 3000));
   }
 }
 
@@ -10319,6 +13297,7 @@ void drawPmdAtScale(PmdMon &m, uint8_t act, int cx, int groundY, uint32_t t, boo
   const uint8_t *fr = a.data + (uint32_t)fi * a.w * a.h;
   int x0 = cx - a.w * s / 2, y0 = groundY - (a.base ? a.base : a.h) * s;
   gPmdInk = { 0, 0, 0, 0 };
+  gPmdLast.fr = fr; gPmdLast.w = a.w; gPmdLast.h = a.h; gPmdLast.x0 = x0; gPmdLast.y0 = y0; gPmdLast.s = s;
   int bx0 = 9999, by0 = 9999, bx1 = -9999, by1 = -9999;
   for (int r = 0; r < a.h; r++) {
     const uint8_t *row = fr + r * a.w;
@@ -10328,7 +13307,7 @@ void drawPmdAtScale(PmdMon &m, uint8_t act, int cx, int groundY, uint32_t t, boo
       if (idx == 0xFF) { c++; continue; }
       int run = 1;   // a run of one colour is one rect, not one per cell
       while (c + run < a.w && row[c + run] == idx) run++;
-      gfx->fillRect(x0 + c * s, y0 + r * s, run * s, s, sil ? INK_K : m.pal[idx]);
+      gfx->fillRect(x0 + c * s, y0 + r * s, run * s, s, sil ? gPmdAtSilCol : m.pal[idx]);
       if (x0 + c * s < bx0) bx0 = x0 + c * s;
       if (x0 + (c + run) * s > bx1) bx1 = x0 + (c + run) * s;
       if (y0 + r * s < by0) by0 = y0 + r * s;
@@ -10337,6 +13316,16 @@ void drawPmdAtScale(PmdMon &m, uint8_t act, int cx, int groundY, uint32_t t, boo
     }
   }
   if (bx1 > bx0) gPmdInk = { (int16_t)bx0, (int16_t)by0, (int16_t)(bx1 - bx0), (int16_t)(by1 - by0) };
+}
+// How far frame fi's feet sit above the act's lowest feet (its anchor, `base`),
+// in art rows.
+int pmdFrameRise(const PmdAct &a, uint8_t fi) {
+  if (!a.frames || !a.data || fi >= a.frames) return 0;
+  const uint8_t *fr = a.data + (uint32_t)fi * a.w * a.h;
+  int low = (a.base ? a.base : a.h) - 1;
+  for (int r = a.h - 1; r >= 0; r--)
+    for (int c = 0; c < a.w; c++) if (fr[r * a.w + c] != 0xFF) return low > r ? low - r : 0;
+  return 0;
 }
 void drawPetAct(PmdMon &m, uint8_t act, int cx, uint32_t t, bool loop, bool sil) {
   const PetFit &f = petFitFor(m);
@@ -10348,7 +13337,13 @@ void drawPetAct(PmdMon &m, uint8_t act, int cx, uint32_t t, bool loop, bool sil)
     rx = rx < 28 ? 28 : rx > 70 ? 70 : rx;
     uiGroundShadow(cx, PET_GROUND, rx, PET_LANE_L, PET_LANE_R);
   }
-  drawPmdAtScale(m, act, cx, PET_GROUND, t, loop, sil, f.s);
+  // v13l: some frames jump inside the art (PIKACHU's idle has its arms-up
+  // frame 36 px over its shadow); on home a frame's feet stay within the hop's
+  // cap of the ground, measured from the act's lowest feet (its anchor)
+  int ground = PET_GROUND;
+  int rise = pmdFrameRise(m.acts[act], pmdFrameAt(m.acts[act], t, loop)) * f.s;
+  if (rise > LIFE_PET_HOP_MAX) ground += rise - LIFE_PET_HOP_MAX;
+  drawPmdAtScale(m, act, cx, ground, t, loop, sil, f.s);
   // the petting box is the frame just drawn, not the union of every frame of
   // every action: that was 246 px wide for a 72 px ONIX standing still
   if (gPmdInk.w > 0) gPetBox = gPmdInk;
@@ -10356,6 +13351,7 @@ void drawPetAct(PmdMon &m, uint8_t act, int cx, uint32_t t, bool loop, bool sil)
 
 void drawPetPMD() {
   uint32_t now = millis();
+  gLifeHopDrawn = false;
 
   if (pet.evolving()) {
     drawEvolveFX(now);
@@ -10366,10 +13362,16 @@ void drawPetPMD() {
   PetMood m = pet.mood();
   uint8_t act;
   bool loop = true;
-  if (celebrating() && m != MOOD_SLEEPING && pmd.has(PMD_POSE)) {
-    // the celebration: a looping hop with sparkles, in place
+  // v13l: the morning's dream -- it is still in bed for 2.5 s before it wakes
+  if (lifeDreaming() && pmd.has(PMD_SLEEP)) {
+    drawPetAct(pmd, PMD_SLEEP, (int)beh.x, now, true, false);
+    return;
+  }
+  if ((celebrating() || uiGreetHopping()) && m != MOOD_SLEEPING && pmd.has(PMD_POSE)) {
+    // the celebration: a looping hop with sparkles, in place. The wake
+    // greeting (v13h) borrows the hop and leaves the sparkles to news.
     drawPetAct(pmd, PMD_POSE, (int)beh.x, now, true, false);
-    drawSparkles(petClampX(petFitFor(pmd), (int)beh.x), PET_GROUND, now);
+    if (celebrating()) drawSparkles(petClampX(petFitFor(pmd), (int)beh.x), PET_GROUND, now);
     return;
   }
   if (m == MOOD_SLEEPING && pmd.has(PMD_SLEEP)) {
@@ -10381,6 +13383,8 @@ void drawPetPMD() {
   } else if (m == MOOD_SAD && pmd.has(PMD_HURT)) {
     act = PMD_HURT;
   } else {
+    // v13l: a reaction, a look toward a tap, a shy step or a nap comes first
+    if (lifePetOverride(now)) return;
     // contento: el planificador decide (idle / paseo / gesto)
     if (now > beh.until) behNext();
     if (beh.mode == 1) {
@@ -10397,17 +13401,1027 @@ void drawPetPMD() {
       loop = false;
     }
     if (!pmd.has(act)) act = PMD_IDLE;
+    if (gTemperShown && beh.mode != 0) gLifeSeen[LB_TEMPER]++;
   }
 
-  drawPetAct(pmd, act, (int)beh.x, now - beh.t0, loop || act == PMD_IDLE, false);
+  // v13l: a hop is played in place (lifePetAct); everything else as before.
+  // The heart is the emote bubble now (lifeDrawEmote), drawn over the scene.
+  if (act == PMD_HOP) lifePetAct(act, (int)beh.x, now - beh.t0, false);
+  else drawPetAct(pmd, act, (int)beh.x, now - beh.t0, loop || act == PMD_IDLE, false);
+}
 
-  // the heart floats by the creature's head, inside the lane
-  if (pet.showHeart()) {
-    int hx = gPetBox.x + gPetBox.w - 40, hy = gPetBox.y - 8;
-    if (hx > PET_LANE_R - 64) hx = PET_LANE_R - 64;
-    if (hy < PET_TOP_MIN) hy = PET_TOP_MIN;
-    drawMap(SPR_HEART, 32, hx, hy, 2, false);
+// ===========================================================================
+// v13l: more life
+//
+// Small things the creature does on its own, built only from what the home
+// screen already has: the PMD actions, the status band (uiSay) and a Gen 3/4
+// emote bubble. Nothing here is explained on screen and nothing new is asked
+// of the player. The rules (caps, odds, windows) live in life.h as pure
+// functions; this block only draws, times and stores.
+//
+// Saves are sacred: none of this writes the save. A gift goes through the
+// bag's own add(); the day counters and the anniversary marks are in their own
+// NVS namespace (LIFE_NVS_NS), which EXPORT, IMPORT and WIPE never see.
+// ===========================================================================
+
+LifeDay gLifeDay;
+LifeAnniv gLifeAnniv;
+bool gLifeLoaded = false;
+uint32_t gLifeOnMs = 0;            // screen-on time, the unprompted budget's clock
+uint32_t gLifeUnpromptedAt = 0;    // gLifeOnMs at the last berry ask / yawn
+bool gLifeUnpromptedAny = false;
+uint32_t gLifeWakeAt = 0;          // millis() of the last screen-on (the greeting)
+static const char *const LIFE_B_NAME[LB_COUNT] = {
+  "visit", "emote", "berry", "look", "victory", "temper", "gift", "dream", "anniv", "yawn", "shimmer" };
+
+// ---- emote bubbles (Gen 3/4 overworld style: white, a 1-art-px dark rim, a tail) ----
+enum : uint8_t {
+  EMO_NONE = 0, EMO_HEART, EMO_NOTE, EMO_EXCL, EMO_SWEAT, EMO_DOTS, EMO_ZZZ,
+  EMO_BERRY, EMO_BATTERY, EMO_BALL, EMO_STAR, EMO_COUNT
+};
+uint32_t gLifeEmoteSeen[EMO_COUNT] = { 0 };   // frames drawn, per kind
+uint8_t gEmote = EMO_NONE;
+uint32_t gEmoteAt = 0;
+uint8_t gEmoteBerry = 0;           // which berry colour EMO_BERRY shows
+static const char *const EMO_BUBBLE[16] = {
+  "................", "...kkkkkkkkkk...", "..kwwwwwwwwwwk..", ".kwwwwwwwwwwwwk.",
+  ".kwwwwwwwwwwwwk.", ".kwwwwwwwwwwwwk.", ".kwwwwwwwwwwwwk.", ".kwwwwwwwwwwwwk.",
+  ".kwwwwwwwwwwwwk.", ".kwwwwwwwwwwwwk.", ".kwwwwwwwwwwwwk.", "..kwwwwwwwwwwk..",
+  "...kkwkkkkkkk...", "...kwk..........", "..kwk...........", "..kk............",
+};
+// 10 x 9 icons, drawn at (3, 2) inside the bubble. Index = EMO_* - 1.
+static const char *const EMO_ICON[EMO_COUNT - 1][9] = {
+  { "..........", ".rr...rr..", "rRrr.rrrr.", "rRrrrrrrr.", "rrrrrrrrr.", ".rrrrrrr..", "..rrrrr...", "...rrr....", "....r....." },   // heart
+  { ".....kkkk.", ".....kkkkk", ".....k...k", ".....k...k", ".....k....", "..kkkk....", ".kkkkk....", ".kkkk.....", ".........." },   // note
+  { "....rr....", "....rr....", "....rr....", "....rr....", "....rr....", "..........", "....rr....", "....rr....", ".........." },   // !
+  { "....b.....", "...bb.....", "...bbb....", "..bbWbb...", "..bWbbb...", "..bbbbb...", "...bbb....", "..........", ".........." },   // sweat
+  { "..........", "..........", "..........", "..........", "kk.kk.kk..", "kk.kk.kk..", "..........", "..........", ".........." },   // ...
+  { "....bbbbb.", ".......b..", "......b...", ".....bbbbb", "bbbb......", "..b.......", ".b........", "bbbb......", ".........." },   // Zz
+  { ".......gg.", "......gg..", "...kkkg...", "..krrrrk..", ".krWrrrrk.", ".krrrrrrk.", ".krrrrrrk.", "..krrrrk..", "...kkkk..." },   // berry
+  { "..........", "..........", "kkkkkkkk..", "krrwwwwkk.", "krrwwwwkk.", "krrwwwwkk.", "kkkkkkkk..", "..........", ".........." },   // low battery
+  { "..kkkkkk..", ".krRrrrrk.", "krrrrrrrrk", "kkkkwwkkkk", "kwwkwwkwwk", "kwwwkkwwwk", ".kwwwwwwk.", "..kkkkkk..", ".........." },   // ball
+  { "....yy....", "....yy....", "yyyyyyyyyy", ".yyyYyyyy.", "..yyyyyy..", "..yyyyyy..", ".yyy..yyy.", ".yy....yy.", ".........." },   // star
+};
+static uint16_t lifeEmoCol(char ch, uint8_t berry) {
+  switch (ch) {
+    case 'k': return C565(24, 24, 32);
+    case 'w': return C565(255, 255, 255);
+    case 'r': return berry == 1 ? C565(0x48, 0x78, 0xD8) : berry == 2 ? C565(0x50, 0xB0, 0x58) : C565(226, 52, 52);
+    case 'R': return C565(255, 150, 150);
+    case 'b': return C565(56, 112, 216);
+    case 'W': return C565(210, 230, 255);
+    case 'g': return C565(80, 176, 88);
+    case 'y': return C565(248, 200, 40);
+    case 'Y': return C565(255, 240, 150);
   }
+  return 0;
+}
+void lifeEmote(uint8_t kind) {
+  if (kind >= EMO_COUNT) return;
+  gEmote = kind;                 // one at a time: a new one replaces the old
+  gEmoteAt = millis();
+}
+bool lifeEmoteUp() { return gEmote != EMO_NONE && millis() - gEmoteAt < LIFE_EMOTE_MS; }
+// The bubble's box for a given art scale, its tail at the creature's head.
+void lifeBubbleRect(int s, int *bx, int *by) {
+  int hx = gPetBox.x + gPetBox.w / 2 + gPetBox.w / 4, top = gPetBox.y;
+  if (gPetBox.w <= 0) { hx = CX + 30; top = 180; }
+  int x = hx - 3 * s, y = top - 2 - 15 * s;
+  // over the status pill (it ends at y 110): sit beside the head instead
+  if (y < PET_TOP_MIN) { x = gPetBox.x + gPetBox.w - 2 * s; y = top + 4 > PET_TOP_MIN ? top + 4 : PET_TOP_MIN; }
+  // on the glass: every corner inside r 205 of the centre
+  for (int i = 0; i < 40; i++) {
+    bool ok = true;
+    for (int k = 0; k < 4; k++) {
+      int cx = x + (k & 1) * 16 * s, cy = y + (k >> 1) * 16 * s;
+      long dx = cx - CX, dy = cy - CY;
+      if (dx * dx + dy * dy > 205L * 205) ok = false;
+    }
+    if (ok) break;
+    x += (x + 8 * s > CX) ? -4 : 4;
+    y += (y + 8 * s > CY) ? -4 : 4;
+  }
+  *bx = x; *by = y;
+}
+void lifeDrawBubble(uint8_t kind, int s, int x, int y) {
+  for (int r = 0; r < 16; r++) {
+    const char *row = EMO_BUBBLE[r];
+    for (int c = 0; c < 16;) {
+      if (row[c] == '.') { c++; continue; }
+      int e = c + 1;
+      while (e < 16 && row[e] == row[c]) e++;
+      gfx->fillRect(x + c * s, y + r * s, (e - c) * s, s, lifeEmoCol(row[c], 0));
+      c = e;
+    }
+  }
+  if (kind == EMO_NONE || kind >= EMO_COUNT) return;
+  const char *const *ic = EMO_ICON[kind - 1];
+  for (int r = 0; r < 9; r++)
+    for (int c = 0; c < 10; c++) {
+      char ch = ic[r][c];
+      if (ch == '.') continue;
+      gfx->fillRect(x + (3 + c) * s, y + (2 + r) * s, s, s, lifeEmoCol(ch, kind == EMO_BERRY ? gEmoteBerry : 0));
+    }
+}
+// The one bubble on screen: a dream frame, an emote, or petting's heart.
+// Pop: 100 ms at 2x, then 3x; it holds and is gone, never faded.
+void lifeDrawEmote(uint32_t now) {
+  uint8_t kind = EMO_NONE;
+  uint32_t t = 0;
+  static bool wasHeart = false;
+  static uint32_t heartAt = 0;
+  bool heart = pet.showHeart();
+  if (heart && !wasHeart) heartAt = now;
+  wasHeart = heart;
+  if (lifeDreaming()) {
+    extern uint32_t gDreamAt; extern uint8_t gDreamIcon;
+    t = now - gDreamAt;
+    kind = ((t / LIFE_DREAM_FRAME_MS) & 1) ? gDreamIcon : EMO_ZZZ;
+    t = LIFE_EMOTE_POP_MS;   // the dream's frames do not pop
+    gLifeSeen[LB_DREAM]++;
+  } else if (uiGreeting()) {
+    return;   // v13m: the creature is greeting; its bubble waits (one at a time)
+  } else if (lifeEmoteUp()) {
+    kind = gEmote; t = now - gEmoteAt;
+  } else if (heart) {
+    kind = EMO_HEART; t = now - heartAt;
+  }
+  if (kind == EMO_NONE) return;
+  int s = t < LIFE_EMOTE_POP_MS ? 2 : 3;
+  int x, y;
+  lifeBubbleRect(s, &x, &y);
+  if (s == 2) { int x3, y3; lifeBubbleRect(3, &x3, &y3); x = x3 + 2; y = y3 + 16; }   // grows from its tail
+  lifeDrawBubble(kind, s, x, y);
+  gLifeEmoteSeen[kind]++;
+  gLifeSeen[LB_EMOTE]++;
+  if (kind == EMO_BERRY) gLifeSeen[LB_BERRY]++;
+  if (kind == EMO_BATTERY) gLifeSeen[LB_YAWN]++;
+}
+
+// ---- reactions: a PMD action from a fallback chain, HOP played in place ----
+struct LifeReact {
+  uint8_t act[2] = { PMD_IDLE, PMD_IDLE };   // step 1, then (optional) step 2
+  uint8_t hops[2] = { 0, 0 };
+  uint8_t steps = 0;
+  uint32_t at = 0, len[2] = { 0, 0 };
+};
+LifeReact gReact;
+uint8_t lifeResolve(const uint8_t *chain, uint8_t n) {
+  for (uint8_t i = 0; i < n; i++)
+    // HOP is always playable: with no HOP art (the ELLO line) or a HOP frame
+    // too tall for the room, lifePetAct lifts the standing pose instead
+    if (chain[i] == PMD_IDLE || chain[i] == PMD_HOP || pmd.has(chain[i])) return chain[i];
+  return PMD_IDLE;
+}
+uint32_t lifeActLen(uint8_t act, uint8_t hops) {
+  if (act == PMD_HOP) return hops * LIFE_HOP_MS + (hops - 1) * LIFE_BOUNCE_GAP_MS;
+  if (act == PMD_IDLE) return 600;
+  return pmdActTotalMs(pmd.acts[act]);
+}
+// chain: the actions in order of preference (the first the species has plays).
+// then: a second step after it (PMD_IDLE for none).
+void lifeReact(const uint8_t *chain, uint8_t n, uint8_t hops, uint8_t then) {
+  if (!pmd.loaded) return;
+  gReact = LifeReact();
+  gReact.act[0] = lifeResolve(chain, n);
+  gReact.hops[0] = hops ? hops : 1;
+  gReact.len[0] = lifeActLen(gReact.act[0], gReact.hops[0]);
+  gReact.steps = 1;
+  if (then != PMD_IDLE && (then == PMD_HOP || pmd.has(then))) {
+    gReact.act[1] = then; gReact.hops[1] = 1;
+    gReact.len[1] = lifeActLen(then, 1);
+    gReact.steps = 2;
+  }
+  gReact.at = millis();
+}
+bool lifeReacting() {
+  if (!gReact.steps) return false;
+  uint32_t t = millis() - gReact.at;
+  if (t >= gReact.len[0] + (gReact.steps > 1 ? gReact.len[1] : 0)) { gReact.steps = 0; return false; }
+  return true;
+}
+
+
+// One frame of a hop at time t, anchored by ITS OWN feet, lifted at most `cap`
+// px (the PMD frames rise 126 px at 6x; on home that hits the title). `act` is
+// PMD_HOP (its frames spread over the hop) or PMD_IDLE (the standing pose,
+// frame 0, lifted the same way: for a species with no HOP art, or a HOP frame
+// too tall for the room). The lift also stops where its top would reach above
+// topMin. Returns false when there is nothing that fits.
+bool lifeDrawHop(PmdMon &m, uint8_t act, int cx, int groundY, uint32_t t, int cap, int s, int topMin) {
+  const PmdAct &a = m.acts[act];
+  if (!a.frames || !a.data) return false;
+  uint32_t th = t % (LIFE_HOP_MS);
+  uint8_t fi = act == PMD_HOP ? (uint8_t)((uint32_t)th * a.frames / LIFE_HOP_MS) : 0;
+  if (fi >= a.frames) fi = a.frames - 1;
+  const uint8_t *fr = a.data + (uint32_t)fi * a.w * a.h;
+  int bottom = -1, top = -1;
+  for (int r = a.h - 1; r >= 0 && bottom < 0; r--)
+    for (int c = 0; c < a.w; c++) if (fr[r * a.w + c] != 0xFF) { bottom = r; break; }
+  for (int r = 0; r < a.h && top < 0; r++)
+    for (int c = 0; c < a.w; c++) if (fr[r * a.w + c] != 0xFF) { top = r; break; }
+  if (bottom < 0) return false;
+  int lift = lifeHopLift(th, cap);
+  int y0 = groundY - (bottom + 1) * s - lift;
+  if (topMin > -999 && y0 + top * s < topMin) y0 = topMin - top * s;   // never above the line
+  if (y0 + (bottom + 1) * s > groundY) y0 = groundY - (bottom + 1) * s;  // nor through the ground
+  if (topMin > -999 && y0 + top * s < topMin) return false;   // a pose taller than the room: it stands instead
+  int x0 = cx - a.w * s / 2;
+  int bx0 = 9999, by0 = 9999, bx1 = -9999, by1 = -9999;
+  for (int r = 0; r < a.h; r++) {
+    const uint8_t *row = fr + r * a.w;
+    for (int c = 0; c < a.w;) {
+      uint8_t idx = row[c];
+      if (idx == 0xFF) { c++; continue; }
+      int run = 1;
+      while (c + run < a.w && row[c + run] == idx) run++;
+      gfx->fillRect(x0 + c * s, y0 + r * s, run * s, s, m.pal[idx]);
+      if (x0 + c * s < bx0) bx0 = x0 + c * s;
+      if (x0 + (c + run) * s > bx1) bx1 = x0 + (c + run) * s;
+      if (y0 + r * s < by0) by0 = y0 + r * s;
+      if (y0 + (r + 1) * s > by1) by1 = y0 + (r + 1) * s;
+      c += run;
+    }
+  }
+  gPmdLast.fr = fr; gPmdLast.w = a.w; gPmdLast.h = a.h; gPmdLast.x0 = x0; gPmdLast.y0 = y0; gPmdLast.s = s;
+  if (bx1 > bx0) gPmdInk = { (int16_t)bx0, (int16_t)by0, (int16_t)(bx1 - bx0), (int16_t)(by1 - by0) };
+  return true;
+}
+// The pet's HOP (or the act itself when it is not a hop), at its home scale.
+void lifePetAct(uint8_t act, int cx, uint32_t t, bool loop) {
+  if (act == PMD_HOP) {
+    const PetFit &f = petFitFor(pmd);
+    cx = petClampX(f, cx);
+    int rx = (f.left + f.right) * 3 / 10;
+    rx = rx < 28 ? 28 : rx > 70 ? 70 : rx;
+    uiGroundShadow(cx, PET_GROUND, rx, PET_LANE_L, PET_LANE_R);
+    // between two hops (the gap) it stands on the ground
+    uint32_t cyc = LIFE_HOP_MS + LIFE_BOUNCE_GAP_MS;
+    // While the EVOLVE pill is up its hit area reaches down to the top of this
+    // creature's tallest home pose (petFitFor's `up`), so the hop stays under
+    // that line; otherwise only the status line (PET_TOP_MIN) bounds it
+    int topMin = uiEvolvePillUp() ? PET_GROUND - f.up : PET_TOP_MIN;
+    if (topMin < PET_TOP_MIN) topMin = PET_TOP_MIN;
+    // v13m: while a line is up (the greeting), the hop stays GREET_AIR_PX
+    // under its pill, as the greeting's own check assumes (uiGreetTopRow)
+    if (uiSaying()) {
+      int sp, sw, sh;
+      if (uiSayLayout(gSayText, &sp, &sw, &sh) && CELEB_Y + sh + GREET_AIR_PX > topMin) topMin = CELEB_Y + sh + GREET_AIR_PX;
+    }
+    uint32_t th = t % cyc;
+    if (th < LIFE_HOP_MS) {
+      // the HOP frame, else the standing pose lifted the same way -- never a
+      // cut back to the ground mid-hop
+      bool art = lifeDrawHop(pmd, PMD_HOP, cx, PET_GROUND, th, LIFE_PET_HOP_MAX, f.s, topMin);
+      bool drawn = art || lifeDrawHop(pmd, PMD_IDLE, cx, PET_GROUND, th, LIFE_PET_HOP_MAX, f.s, topMin);
+      if (drawn) { if (art) gLifeHopArt++; else gLifeHopIdle++; gLifeHopDrawn = true; }
+      int lift = drawn ? PET_GROUND - (gPmdInk.y + gPmdInk.h) : 0;   // how far its feet left the ground
+      if (lifeHopLift(th, LIFE_PET_HOP_MAX) >= 3 && lift <= 0) gLifeHopGround++;   // tests
+      if (drawn) {
+        gPetBox = gPmdInk;
+        if (lift > gLifeHopMax) gLifeHopMax = lift;
+        return;
+      }
+    }
+    act = PMD_IDLE; loop = true;
+  }
+  drawPetAct(pmd, act, cx, t, loop, false);
+}
+
+// ---- look toward a tap, the shy step, the lazy nap ----
+uint32_t gLookUntil = 0;
+bool gLookRight = false;
+uint32_t gShyTaps[LIFE_SHY_TAPS] = { 0 };
+uint8_t gShyAt = 0;
+uint32_t gShyUntil = 0;
+float gShyFromX = 0;
+uint8_t lifeTemperNow() { return lifeTemper(pet.ivAtk, pet.ivDef, pet.ivSpe, pet.ivHp); }
+
+// ---- the visitor: walks in from the right edge, stands, is a wild fight ----
+PmdMon gVisPmd;
+struct LifeVisitor {
+  bool on = false;
+  uint8_t phase = 0;        // 0 walking in, 1 here, 2 walking off
+  int16_t dex = 0;
+  float x = 0, stopX = 0;
+  uint32_t t0 = 0, phaseAt = 0, nextBounce = 0;
+  bool greeted = false;
+  int16_t inkOff = 0;       // its drawn ink's left edge, relative to its x (0: not drawn yet)
+  // v13p: every frame of its idle and walks, as drawn: ink columns [inkL, inkR)
+  // relative to its x, and the lowest ink row relative to the ground
+  int16_t inkL = 0, inkR = 0, inkBot = 0;
+  int16_t lift = 0;         // how far it is drawn above the ground this frame
+};
+LifeVisitor gVis;
+PetBox gVisInkDrawn = { 0, 0, 0, 0 };   // the visitor's ink as last drawn (v13p, for tests)
+void lifeVisitorInkDrawn(int *x, int *y, int *w, int *h) { *x = gVisInkDrawn.x; *y = gVisInkDrawn.y; *w = gVisInkDrawn.w; *h = gVisInkDrawn.h; }
+#define VIS_S 3   // the mockups: a wild one at half the pet's size
+#define VIS_IN_MS 2000UL
+bool lifeVisitorOn() { return gVis.on; }
+// The rightmost x the pet may stand at while a visitor is here: its ink clear
+// of the visitor's by 8 px. Before the visitor's first frame, LIFE_VISIT_PET_X.
+// v13n: a victory day has no visitor (lifeVisitStart), so the badge never
+// stands between them and the pet keeps its v13l spot.
+#define VIC_BADGE_R (BADGE_PX / 2)
+bool lifeVictoryUp();
+int lifeVisitPetX() {
+  if (!gVis.inkOff || gPetBox.w <= 0) return LIFE_VISIT_PET_X;
+  return (int)gVis.stopX + gVis.inkOff - gPetBox.w / 2 - 8;
+}
+// The visitor's ink's left edge where it stands or walks, or 0 with none drawn.
+int lifeVisitorInkLeft() {
+  if (!gVis.on || !gVis.inkOff) return 0;
+  return (int)(gVis.phase == 1 ? gVis.stopX : gVis.x) + gVis.inkOff;
+}
+// v13n: the right edge of the visitor's canvas where it stands (its ink is
+// inside it), or 0 with none here. v13n_test holds it clear of the HYG label.
+int lifeVisitorCanvasRight() {
+  if (!gVis.on || !gVisPmd.loaded) return 0;
+  return (int)gVis.stopX + gVisPmd.acts[PMD_IDLE].w * VIS_S / 2;
+}
+int16_t lifeVisitorDex() { return gVis.on ? gVis.dex : 0; }
+void lifeVisitorClear() {
+  gVis = LifeVisitor();
+  if (gVisPmd.loaded) gVisPmd.unload();
+}
+void lifeVisitorLeave() {
+  if (!gVis.on || gVis.phase == 2) return;
+  gVis.phase = 2; gVis.phaseAt = millis();
+}
+// The visitor's tap area: LIFE_VISIT_HIT square on its middle, inside r 200,
+// above the care row and clear of the pet.
+bool lifeVisitorHit(int16_t x, int16_t y) {
+  if (!gVis.on || gVis.phase != 1) return false;
+  int cx = (int)gVis.stopX, cy = PET_GROUND - LIFE_VISIT_HIT / 2;
+  if (abs(x - cx) > LIFE_VISIT_HIT / 2 || abs(y - cy) > LIFE_VISIT_HIT / 2) return false;
+  long dx = x - CX, dy = y - CY;
+  if (dx * dx + dy * dy > (long)LIFE_VISIT_HIT_R * LIFE_VISIT_HIT_R) return false;
+  if (y >= 310) return false;
+  if (gPetBox.w > 0 && x < gPetBox.x + gPetBox.w + 12 && x >= gPetBox.x - 12 &&
+      y >= gPetBox.y - 12 && y < gPetBox.y + gPetBox.h + 12) return false;   // the pet's zone is the pet's
+  return true;
+}
+void lifeVisitorRect(int *x, int *y, int *w, int *h) {
+  *x = (int)gVis.stopX - LIFE_VISIT_HIT / 2; *y = PET_GROUND - LIFE_VISIT_HIT; *w = LIFE_VISIT_HIT; *h = LIFE_VISIT_HIT;
+}
+// v13n: on a victory day the day is the pet's own: no visitor comes. v13m made
+// the visitor stop past the badge, but the badge still covered VENUSAUR by
+// 38 px, and the row of pet, badge and visitor fits the lane for about 1 pair
+// in 17 (a Kanto census over every home pose and the HYG label's plate), so
+// there is no placement that works for the wide pets. Checked before the SD
+// read, so a refused day costs nothing. v13n F3a: only a day with a BADGE on
+// the ground. Any win marks the victory day (a wild fight, a catch, a link
+// fight), but only a gym win draws a badge (wonBadge), so a wild catch no
+// longer keeps the visitors away all day.
+bool lifeVictoryToday();
+// v13p: the ink span of every frame of an act drawn at scale s centred on cx 0
+// with its feet on ground 0: columns [*l, *r) and the lowest row's bottom.
+static void pmdActInkSpan(const PmdAct &a, int s, int *l, int *r, int *bot) {
+  if (!a.frames || !a.data) return;
+  int c0 = a.w, c1 = -1, r1 = -1;
+  for (uint8_t f = 0; f < a.frames; f++) {
+    const uint8_t *fr = a.data + (uint32_t)f * a.w * a.h;
+    for (int rr = 0; rr < a.h; rr++) for (int c = 0; c < a.w; c++)
+      if (fr[rr * a.w + c] != 0xFF) { if (c < c0) c0 = c; if (c > c1) c1 = c; if (rr > r1) r1 = rr; }
+  }
+  if (c1 < 0) return;
+  int x0 = -a.w * s / 2, y0 = -(a.base ? a.base : a.h) * s;
+  if (x0 + c0 * s < *l) *l = x0 + c0 * s;
+  if (x0 + (c1 + 1) * s > *r) *r = x0 + (c1 + 1) * s;
+  if (y0 + (r1 + 1) * s > *bot) *bot = y0 + (r1 + 1) * s;
+}
+// v13p2 (proxy fix C): the visitor walks in from the right edge ON THE
+// GROUND, and the HYG label's plate sits on its way. v13p drew it up to 28 px
+// higher near the plate, so it walked on air for a second. Now the label makes
+// way instead: it fades out as the visitor's ink comes within VIS_FADE_PX of
+// its plate and is gone (not drawn at all) while they overlap, then fades back
+// as it walks on. The span is every frame of its idle and walks (inkL/inkR,
+// from lifeVisitStart), so no single frame can reach the plate while the label
+// still shows.
+#define VIS_FADE_PX 24
+// Columns of air between the visitor's widest ink and the HYG plate: < 0 when
+// they overlap (rows shared too), 999 when no visitor stands on the home screen.
+int lifeVisitLabelGap() {
+  if (!gVis.on || !gVisPmd.loaded || gVis.inkR <= gVis.inkL) return 999;
+  int px, py, pw, ph; uiCareLabelPlateRect(3, &px, &py, &pw, &ph);
+  if (PET_GROUND + gVis.inkBot <= py) return 999;   // its feet stay above the plate
+  int cx = (int)gVis.x, l = cx + gVis.inkL, r = cx + gVis.inkR;
+  return l >= px + pw ? l - (px + pw) : r <= px ? px - r : -1;
+}
+// The HYG label's strength, 0 (not drawn) .. 16 (as always).
+int uiHygLabelFade() {
+  int g = lifeVisitLabelGap();
+  if (g < 0) return 0;
+  if (g >= VIS_FADE_PX) return 16;
+  return (g * 16 + VIS_FADE_PX - 1) / VIS_FADE_PX;
+}
+int lifeVisitorLift() { return gVis.on ? gVis.lift : 0; }
+bool lifeVisitStart() {
+  // the whole day, not only while the badge shows (eating hides it)
+  if (lifeVictoryToday() && gLifeDay.wonBadge != 0xFF) return false;
+  int16_t dex = wildPickSpecies(currentExploreRegion(), R_COMUN, gLifeRng.next() % 65536);
+  if (!dex || !gVisPmd.load(dex) || !gVisPmd.has(PMD_IDLE)) { if (gVisPmd.loaded) gVisPmd.unload(); return false; }
+  const PmdAct &a = gVisPmd.acts[PMD_IDLE];
+  gVis = LifeVisitor();
+  gVis.on = true; gVis.dex = dex;
+  gVis.inkL = 9999; gVis.inkR = -9999; gVis.inkBot = -9999;
+  { int l = 9999, r = -9999, b = -9999;
+    for (uint8_t k : { (uint8_t)PMD_IDLE, (uint8_t)PMD_WALKL, (uint8_t)PMD_WALKR })
+      if (gVisPmd.has(k)) pmdActInkSpan(gVisPmd.acts[k], VIS_S, &l, &r, &b);
+    gVis.inkL = (int16_t)l; gVis.inkR = (int16_t)r; gVis.inkBot = (int16_t)(b < 0 ? 0 : b); }
+  gVis.stopX = lifeVisitStopX();   // its canvas's right edge at x 320
+  gVis.x = 466 + a.w * VIS_S / 2;
+  gVis.t0 = gVis.phaseAt = millis();
+  gVis.nextBounce = gVis.t0 + VIS_IN_MS + LIFE_BOUNCE_EVERY_MS;
+  extern bool gDreamVisit; gDreamVisit = true;
+  // the pet steps aside, to the left, to face it
+  beh.mode = 1; beh.t0 = millis(); beh.until = millis() + 15000;
+  beh.targetX = pmd.loaded ? petClampX(petFitFor(pmd), lifeVisitPetX()) : lifeVisitPetX();
+  return true;
+}
+// Where the visitor stops: its canvas's right edge at LIFE_VISIT_RIGHT.
+float lifeVisitStopX() {
+  return LIFE_VISIT_RIGHT - gVisPmd.acts[PMD_IDLE].w * VIS_S / 2;
+}
+void lifeDrawVisitor(uint32_t now) {
+  if (!gVis.on || !gVisPmd.loaded) return;
+  uint32_t t = now - gVis.phaseAt;
+  uint8_t act = PMD_IDLE;
+  if (gVis.phase == 0) {
+    float u = t >= VIS_IN_MS ? 1.0f : (float)t / VIS_IN_MS;
+    float from = 466 + gVisPmd.acts[PMD_IDLE].w * VIS_S / 2;
+    gVis.x = from + (gVis.stopX - from) * u;
+    act = gVisPmd.has(PMD_WALKL) ? PMD_WALKL : PMD_IDLE;
+    if (t >= VIS_IN_MS) { gVis.phase = 1; gVis.phaseAt = now; gVis.x = gVis.stopX; }
+  } else if (gVis.phase == 2) {
+    float u = t >= LIFE_VISIT_LEAVE_MS ? 1.0f : (float)t / LIFE_VISIT_LEAVE_MS;
+    gVis.x = gVis.stopX + (520 - gVis.stopX) * u;
+    act = gVisPmd.has(PMD_WALKR) ? PMD_WALKR : PMD_IDLE;
+    if (t >= LIFE_VISIT_LEAVE_MS) { lifeVisitorClear(); return; }
+  }
+  int cx = (int)gVis.x;
+  // v13p2: it walks on the ground, with its shadow under it all the way; the
+  // HYG label fades for it instead (uiHygLabelFade). lift is what a test reads.
+  const int gy = PET_GROUND;
+  gVis.lift = (int16_t)(PET_GROUND - gy);
+  uiGroundShadow(cx, PET_GROUND, 34, 0, 465);
+  // "tap me": two small hops, then a wait of 5 s +- 1 s
+  if (gVis.phase == 1 && gVisPmd.has(PMD_HOP) && (int32_t)(now - gVis.nextBounce) >= 0) {
+    uint32_t tb = now - gVis.nextBounce, cyc = LIFE_HOP_MS + LIFE_BOUNCE_GAP_MS;
+    if (tb < 2 * cyc) {
+      if ((tb % cyc) < LIFE_HOP_MS &&
+          lifeDrawHop(gVisPmd, PMD_HOP, cx, PET_GROUND, tb % cyc, LIFE_VISITOR_HOP_MAX, VIS_S, -999)) {
+        gVisInkDrawn = gPmdInk;
+        gLifeSeen[LB_VISIT]++;
+        return;
+      }
+    } else {
+      gVis.nextBounce = now + LIFE_BOUNCE_EVERY_MS - LIFE_BOUNCE_JIT_MS + gLifeRng.next() % (2 * LIFE_BOUNCE_JIT_MS + 1);
+    }
+  }
+  drawPmdAtScale(gVisPmd, act, cx, gy, now - gVis.t0, true, false, VIS_S);
+  gVisInkDrawn = gPmdInk;
+  if (gVis.phase == 1 && gPmdInk.w > 0) gVis.inkOff = (int16_t)(gPmdInk.x - cx);
+  gLifeSeen[LB_VISIT]++;
+}
+
+// ---- gifts ----
+uint32_t gGiftAt = 0;
+uint8_t gGiftItem = ITEM_NONE;
+bool lifeGiftUp() { return gGiftItem != ITEM_NONE && millis() - gGiftAt < LIFE_HOP_MS + LIFE_EMOTE_HOLD_MS + LIFE_GIFT_ITEM_MS; }
+void lifeGiftStart(uint8_t item) {
+  uint8_t got = bag.add((ItemKey)item, 1);   // the bag's own path; it never overflows a stack
+  if (!got) return;
+  gGiftItem = item; gGiftAt = millis();
+  static const uint8_t hop[] = { PMD_HOP };
+  lifeReact(hop, 1, 1, PMD_IDLE);
+}
+void lifeDrawGift(uint32_t now) {
+  if (!lifeGiftUp()) { if (gGiftItem != ITEM_NONE && millis() - gGiftAt >= LIFE_HOP_MS) gGiftItem = ITEM_NONE; return; }
+  uint32_t t = now - gGiftAt;
+  static uint32_t exclFor = 0;   // the "!" once, after the hop
+  if (t >= LIFE_HOP_MS && exclFor != gGiftAt) { exclFor = gGiftAt; lifeEmote(EMO_EXCL); }
+  uint32_t itemAt = LIFE_HOP_MS + LIFE_EMOTE_HOLD_MS;
+  if (t < itemAt) return;
+  uint32_t ti = t - itemAt;
+  static uint32_t saidFor = 0;
+  if (saidFor != gGiftAt) {
+    saidFor = gGiftAt;
+    char b[24];
+    snprintf(b, sizeof b, T(S_LIFE_GIFT_FMT), itemEntry((ItemKey)gGiftItem).name);
+    uiSay(b);
+  }
+  int cx = gPetBox.w > 0 ? gPetBox.x + gPetBox.w + 24 : CX + 70;
+  if (cx > 330) cx = 330;
+  int dy = ti > LIFE_GIFT_ITEM_MS - 500 ? (int)((ti - (LIFE_GIFT_ITEM_MS - 500)) * LIFE_GIFT_SLIDE_PX / 500) : 0;
+  drawItemIcon(gGiftItem, cx, PET_GROUND - 18 + dy);
+  gLifeSeen[LB_GIFT]++;
+}
+
+// ---- anniversaries: the creature's day 7, 30, 100, then every 100 days ----
+uint32_t gConfettiAt = 0;
+bool gConfettiOn = false;
+void lifeAnnivFire(uint16_t day) {
+  char b[40];
+  const char *nm = pet.trainerName[0] && strcmp(pet.trainerName, "TRAINER") ? pet.trainerName : "";
+  // the child's name whole, or not at all: a line that would not fit says
+  // "Day 30 together!" instead of "DENI"
+  if (!nm[0] || !lifeAnnivText(b, sizeof b, T(S_LIFE_ANNIV_FMT), day, nm))
+    lifeAnnivText(b, sizeof b, T(S_LIFE_ANNIVN_FMT), day, "");
+  uiSay(b);
+  static const uint8_t hop[] = { PMD_HOP };
+  lifeReact(hop, 1, 2, PMD_IDLE);
+  lifeEmote(EMO_HEART);
+  gConfettiAt = millis(); gConfettiOn = true;
+}
+void lifeDrawConfetti(uint32_t now) {
+  if (!gConfettiOn) return;
+  uint32_t t = now - gConfettiAt;
+  if (t >= 1500) { gConfettiOn = false; return; }
+  static const uint16_t col[5] = { C565(0xF2, 0x7A, 0x4A), C565(0xF6, 0xCE, 0x46), C565(0x7C, 0xC8, 0x6E),
+                                   C565(0x86, 0xB0, 0xE8), C565(0xE0, 0x60, 0xB0) };
+  for (int i = 0; i < 24; i++) {
+    int x = 116 + (i * 97) % 234;
+    int y = PET_TOP_MIN + ((i * 53) % 60) + (int)(t * (90 + (i % 5) * 12) / 1000);
+    if (y > PET_FLOOR - 8) continue;
+    int w = (i & 1) ? 6 : 4, h = (i & 1) ? 4 : 6;
+    gfx->fillRect(x, y, w, h, col[i % 5]);
+  }
+  gLifeSeen[LB_ANNIV]++;
+}
+
+// ---- dreams: what happened yesterday, shown in the Zz bubble at the first look ----
+bool gDreamBerry = false, gDreamBadge = false, gDreamVisit = false;
+uint8_t gDreamBerryCol = 0;
+uint32_t gDreamAt = 0;
+uint8_t gDreamIcon = EMO_ZZZ;
+bool gDreamOn = false;
+bool lifeDreaming() {
+  if (gDreamOn && millis() - gDreamAt >= LIFE_DREAM_MS) gDreamOn = false;
+  return gDreamOn;
+}
+// The good morning is due. With something to dream of, it dreams for 2.5 s
+// first, still in bed, and the morning comes after; returns true while it
+// does. Nothing to dream of: false, and the morning is not held up at all.
+bool lifeDreamBegin() {
+  if (lifeDreaming()) return true;
+  uint8_t icon = gDreamBadge ? EMO_STAR : gDreamVisit ? EMO_BALL : gDreamBerry ? EMO_BERRY : EMO_NONE;
+  gDreamBadge = gDreamVisit = gDreamBerry = false;
+  if (icon == EMO_NONE || uiCurrentScreen() != SCR_MAIN) return false;
+  gDreamIcon = icon;
+  gEmoteBerry = gDreamBerryCol;
+  gDreamAt = millis();
+  gDreamOn = true;
+  return true;
+}
+
+// ---- victory day ----
+uint32_t gVicPoseAt = 0;
+bool lifeVictoryToday() {
+  return gLifeDay.wonDay && pet.clockKnown() && gLifeDay.wonDay == (uint16_t)(pet.lastSeenEpoch / 86400) && !pet.sleeping;
+}
+// The badge (and its glint) as drawn: its centre beside the pet.
+bool lifeVictoryUp() { return lifeVictoryToday() && pet.mood() == MOOD_HAPPY && !pet.isEgg(); }
+// v13p: the badge sits on the ME card's gold ring -- a cream disc, then a
+// lit ring (2 px) and a deep ring (2 px) outside it -- so a won badge reads as
+// the same prize on home as on the card. The ring's left edge keeps the old
+// 10 px tuck into the creature's box.
+#define VIC_RING_R (VIC_BADGE_R + 4)   // 20: deep 20..19, lit 18..17, cream inside
+void lifeVictoryCentre(int *cx, int *cy) {
+  int x = gPetBox.w > 0 ? gPetBox.x + gPetBox.w + 10 : CX + 60;
+  if (x > 336) x = 336;
+  if (x < 130) x = 130;
+  *cx = x; *cy = PET_GROUND - 14;
+}
+// The ring's box; the glint (cx + 10, cy - 12, arms up to 5 px) is inside it.
+void lifeVictoryRect(int *x, int *y, int *w, int *h) {
+  int cx, cy; lifeVictoryCentre(&cx, &cy);
+  *x = cx - VIC_RING_R; *y = cy - VIC_RING_R; *w = 2 * VIC_RING_R + 1; *h = 2 * VIC_RING_R + 1;
+}
+int lifeVictoryRingR() { return VIC_RING_R; }
+int uiHomeTrayTop() { return HOME_ROWS; }   // the scene's last row + 1: the care tray's ground below (v13p)
+void lifeDrawVictory(uint32_t now) {
+  if (!lifeVictoryUp()) return;
+  // v13n: a visitor still in when the day became a victory day shares the
+  // lane: the badge waits until it has gone
+  if (lifeVisitorOn()) return;
+  int cx, cy; lifeVictoryCentre(&cx, &cy);
+  if (gLifeDay.wonBadge != 0xFF) {
+    gfx->fillCircle(cx, cy, VIC_RING_R, UI_BG_DAY);
+    gfx->drawCircle(cx, cy, VIC_RING_R, BADGE_HALO_DEEP);       // the ME card's HARD ring,
+    gfx->drawCircle(cx, cy, VIC_RING_R - 1, BADGE_HALO_DEEP);   // deep gold outside
+    gfx->drawCircle(cx, cy, VIC_RING_R - 2, BADGE_HALO_LIT);    // and lit gold inside
+    gfx->drawCircle(cx, cy, VIC_RING_R - 3, BADGE_HALO_LIT);
+    drawGymBadge(gLifeDay.wonRegion, gLifeDay.wonBadge, cx, cy, true, UI_BG_DAY);
+  }
+  // a glint now and then: the celebration's sparkle cross, once
+  if ((now % LIFE_GLINT_EVERY_MS) < LIFE_GLINT_MS) {
+    int r = 3 + (int)((now % LIFE_GLINT_MS) / 100) % 3;
+    int gx = cx + 10, gy = cy - 12;
+    gfx->fillRect(gx - r, gy - 1, 2 * r + 1, 3, UI_WHITE);
+    gfx->fillRect(gx - 1, gy - r, 3, 2 * r + 1, UI_WHITE);
+  }
+  gLifeSeen[LB_VICTORY]++;
+}
+
+// ---- evolution shimmer: a warm 2 px glow round the silhouette, now and then ----
+uint32_t gShimNext = 0, gShimAt = 0;
+bool gShimOn = false;
+bool lifeShimmerAllowed() {
+  if (pet.isEgg() || pet.sleeping || pet.frozen) return false;
+  const DexEntry &d = DEX_TBL[pet.speciesId];
+  uint16_t gate = (uint16_t)(d.evolveLevel + pet.careMistakes + pet.evoPenalty());
+  // v13m: the pill's REASON, not whether it is drawn: a greeting or a medal
+  // hides the pill for a moment, and the shimmer flashed in that gap
+  return lifeShimmerWindow(d.evolvesTo != 0 && pet.evoTargetShowable(), pet.level(), gate,
+                           uiEvolvePillUp() || pet.wantEvolveButton());
+}
+static void lifeGlowStrip(uint16_t *fb, int x, int y, int w, int h, int a, int *bb) {
+  const uint16_t warm = C565(255, 214, 120);
+  for (int yy = y; yy < y + h; yy++) {
+    if (yy < 0 || yy >= 466) continue;
+    for (int xx = x; xx < x + w; xx++) {
+      if (xx < 0 || xx >= 466) continue;
+      int dx = xx - 233, dy = yy - 233;
+      if (dx * dx + dy * dy > 229 * 229) continue;
+      uint16_t &c = fb[yy * 466 + xx];
+      c = uiBlend16(c, warm, a);
+      gFbDirectWr++; gFbDirectRd++;
+      if (xx < bb[0]) bb[0] = xx;
+      if (yy < bb[1]) bb[1] = yy;
+      if (xx > bb[2]) bb[2] = xx;
+      if (yy > bb[3]) bb[3] = yy;
+    }
+  }
+}
+void lifeDrawShimmer(uint32_t now) {
+  if (gShimOn && pet.wantEvolveButton()) gShimOn = false;   // v13m: EVOLVE says it louder, now
+  if (!gShimOn || !gPmdLast.fr) return;
+  uint32_t t = now - gShimAt;
+  if (t >= LIFE_SHIMMER_MS) { gShimOn = false; return; }
+  int peak = LIFE_SHIMMER_PEAK * 16 / 256;          // the rim, as uiBlend16's /16
+  int a = (int)(t < LIFE_SHIMMER_MS / 2 ? t : LIFE_SHIMMER_MS - t) * 2 * peak / LIFE_SHIMMER_MS;
+  if (a < 1) a = 1;
+  uint16_t *fb = gfx->getFramebuffer();
+  if (!fb) return;
+  const PmdLastFrame &L = gPmdLast;
+  int bb[4] = { 9999, 9999, -1, -1 };
+  auto op = [&](int r, int c) { return r >= 0 && r < L.h && c >= 0 && c < L.w && L.fr[r * L.w + c] != 0xFF; };
+  for (int r = 0; r < L.h; r++)
+    for (int c = 0; c < L.w; c++) {
+      if (!op(r, c)) continue;
+      int px = L.x0 + c * L.s, py = L.y0 + r * L.s;
+      if (!op(r - 1, c)) lifeGlowStrip(fb, px, py - 2, L.s, 2, a, bb);
+      if (!op(r + 1, c)) lifeGlowStrip(fb, px, py + L.s, L.s, 2, a, bb);
+      if (!op(r, c - 1)) lifeGlowStrip(fb, px - 2, py, 2, L.s, a, bb);
+      if (!op(r, c + 1)) lifeGlowStrip(fb, px + L.s, py, 2, L.s, a, bb);
+    }
+  // the peak (the middle LIFE_SHIMMER_FLASH_MS): the creature's own pixels go
+  // LIFE_SHIMMER_TINT/256 of the way to warm white -- the games' evolution flash,
+  // small. The rim alone was 1.02-1.10:1 on the day sky: nobody saw it.
+  uint32_t f0 = (LIFE_SHIMMER_MS - LIFE_SHIMMER_FLASH_MS) / 2;
+  if (t >= f0 && t < f0 + LIFE_SHIMMER_FLASH_MS) {
+    const int wr = 255, wg = 240, wb = 200, k = LIFE_SHIMMER_TINT;
+    for (int r = 0; r < L.h; r++)
+      for (int c = 0; c < L.w; c++) {
+        if (!op(r, c)) continue;
+        for (int yy = L.y0 + r * L.s; yy < L.y0 + (r + 1) * L.s; yy++) {
+          if (yy < 0 || yy >= 466) continue;
+          for (int xx = L.x0 + c * L.s; xx < L.x0 + (c + 1) * L.s; xx++) {
+            if (xx < 0 || xx >= 466) continue;
+            uint16_t &px = fb[yy * 466 + xx];
+            int pr = ((px >> 11) & 31) * 255 / 31, pg = ((px >> 5) & 63) * 255 / 63, pb = (px & 31) * 255 / 31;
+            pr += (wr - pr) * k / 256; pg += (wg - pg) * k / 256; pb += (wb - pb) * k / 256;
+            px = C565(pr, pg, pb);
+            gFbDirectWr++; gFbDirectRd++;
+            if (xx < bb[0]) bb[0] = xx;
+            if (yy < bb[1]) bb[1] = yy;
+            if (xx > bb[2]) bb[2] = xx;
+            if (yy > bb[3]) bb[3] = yy;
+          }
+        }
+      }
+  }
+  if (bb[2] >= bb[0]) fbOpUnknown(bb[0], bb[1], bb[2] - bb[0] + 1, bb[3] - bb[1] + 1);
+  // three sparkles round the head at the peak, each kept on the glass
+  if (t >= f0 && t < f0 + LIFE_SHIMMER_FLASH_MS) {
+    // beside the head, not on it: a yellow cross over a yellow creature vanishes
+    const int sp[3][3] = { { gPetBox.w + 10, 8, 5 }, { -10, 24, 4 }, { gPetBox.w / 2, -10, 4 } };
+    for (int i = 0; i < 3; i++) {
+      int sx = gPetBox.x + sp[i][0], sy = gPetBox.y + sp[i][1], rr = sp[i][2];
+      if (sy - rr < PET_TOP_MIN - 14) sy = PET_TOP_MIN - 14 + rr;
+      int dx = sx - 233, dy = sy - 233;
+      if ((dx * dx + dy * dy) > (229 - rr) * (229 - rr)) continue;
+      gfx->fillRect(sx - rr, sy - 1, 2 * rr + 1, 3, C565(0xff, 0xe0, 0x70));
+      gfx->fillRect(sx - 1, sy - rr, 3, 2 * rr + 1, C565(0xff, 0xe0, 0x70));
+    }
+  }
+  gLifeSeen[LB_SHIMMER]++;
+}
+
+// ---- the pet, when one of these has the say: called from drawPetPMD's happy branch ----
+// Returns true when it drew the creature.
+bool lifePetOverride(uint32_t now) {
+  if (lifeReacting()) {
+    uint32_t t = now - gReact.at;
+    uint8_t i = t < gReact.len[0] ? 0 : 1;
+    if (i == 1) t -= gReact.len[0];
+    lifePetAct(gReact.act[i], (int)beh.x, t, gReact.act[i] == PMD_IDLE);
+    return true;
+  }
+  if (gShyUntil && (int32_t)(gShyUntil - now) > 0) {   // shy: one step back
+    float u = 1.0f - (float)(gShyUntil - now) / LIFE_SHY_STEP_MS;
+    beh.x = gShyFromX - LIFE_SHY_STEP_PX * u;
+    beh.targetX = beh.x;
+    drawPetAct(pmd, pmd.has(PMD_WALKL) ? PMD_WALKL : PMD_IDLE, (int)beh.x, now, true, false);
+    gLifeSeen[LB_TEMPER]++;
+    return true;
+  }
+  gShyUntil = 0;
+  if (gLookUntil && (int32_t)(gLookUntil - now) > 0) {   // looking toward a tap: WALK frame 0, held
+    uint8_t a = gLookRight ? PMD_WALKR : PMD_WALKL;
+    if (!pmd.has(a)) a = PMD_IDLE;
+    drawPetAct(pmd, a, (int)beh.x, 0, false, false);
+    gLifeSeen[LB_LOOK]++;
+    return true;
+  }
+  gLookUntil = 0;
+  if (gNapUntil && (int32_t)(gNapUntil - now) > 0 && pmd.has(PMD_SLEEP)) {   // lazy: a short nap
+    drawPetAct(pmd, PMD_SLEEP, (int)beh.x, now, true, false);
+    gLifeSeen[LB_TEMPER]++;
+    return true;
+  }
+  gNapUntil = 0;
+  return false;
+}
+
+// ---- persistence (LIFE_NVS_NS, never the save) ----
+void lifeLoad() {
+  gLifeLoaded = true;
+  Preferences p;
+  if (p.begin(LIFE_NVS_NS, true)) {
+    LifeDay d;
+    if (p.getBytesLength(LIFE_KEY_DAY) == sizeof(LifeDay) && p.getBytes(LIFE_KEY_DAY, &d, sizeof d) == sizeof d && d.ver == LIFE_VER)
+      gLifeDay = d;
+    LifeAnniv a;
+    if (p.getBytesLength(LIFE_KEY_ANNIV) == sizeof(LifeAnniv) && p.getBytes(LIFE_KEY_ANNIV, &a, sizeof a) == sizeof a)
+      gLifeAnniv = a;
+    p.end();
+  }
+}
+static void lifePut(const char *key, const void *v, size_t n) {
+  if (nvsLowOnSpace()) return;   // never the write that fills NVS (see nvsinfo.cpp)
+  Preferences p;
+  if (!p.begin(LIFE_NVS_NS, false)) return;
+  p.putBytes(key, v, n);
+  p.end();
+}
+void lifeSaveDay() { lifePut(LIFE_KEY_DAY, &gLifeDay, sizeof gLifeDay); }
+void lifeSaveAnniv() { lifePut(LIFE_KEY_ANNIV, &gLifeAnniv, sizeof gLifeAnniv); }
+
+// ---- events from the rest of the sketch ----
+void lifeOnTap() {   // any tap on home
+  gNapUntil = 0;
+}
+void lifeOnPetTap() {
+  uint32_t now = millis();
+  gShyTaps[gShyAt] = now; gShyAt = (gShyAt + 1) % LIFE_SHY_TAPS;
+  uint32_t oldest = gShyTaps[gShyAt];   // the 5th tap back
+  bool burst = oldest && now - oldest <= LIFE_SHY_WINDOW_MS;
+  if (burst && lifeTemperNow() == TEMPER_SHY && pmd.has(PMD_WALKL)) {
+    gShyFromX = beh.x;
+    gShyUntil = now + LIFE_SHY_STEP_MS;
+    gReact.steps = 0;
+    for (auto &t : gShyTaps) t = 0;
+    return;   // the heart still shows: caress() already ran
+  }
+  static const uint8_t pet_[] = { PMD_NOD, PMD_HOP, PMD_IDLE };
+  if (!gShyUntil) lifeReact(pet_, 3, 1, PMD_IDLE);
+}
+// Returns true when it turned: the tap changed the screen, so it makes its sound
+// (sound_test: a tap that changes the screen plays exactly one).
+bool lifeOnSceneTap(int16_t x, int16_t y) {
+  if (pet.isEgg() || pet.sleeping || pet.mood() != MOOD_HAPPY || !pmd.loaded) return false;
+  gLookRight = x > (int)beh.x;
+  gLookUntil = millis() + LIFE_LOOK_MS;   // a second tap restarts the hold; nothing queues
+  return true;
+}
+void lifeOnFeed(uint8_t color, bool loved) {
+  gDreamBerry = true; gDreamBerryCol = color;
+  if (loved) { extern bool gFavHopDue; gFavHopDue = true; }
+}
+bool gFavHopDue = false;
+uint8_t gBattleReact = 0;   // 1 won, 2 lost: played when home shows next
+void lifeOnBattleEnd(bool won, int8_t trainer, uint8_t region, bool link) {
+  gBattleReact = won ? 1 : 2;
+  if (!won || !pet.clockKnown()) return;
+  const uint16_t today = (uint16_t)(pet.lastSeenEpoch / 86400);
+  const uint8_t badge = (trainer >= 0 && trainer < 8 && !link) ? (uint8_t)trainer : 0xFF;
+  // a plain win later the same day keeps the day's new badge (v13q)
+  if (badge == 0xFF && gLifeDay.wonDay == today && gLifeDay.wonBadge != 0xFF) return;
+  gLifeDay.wonDay = today;
+  gLifeDay.wonRegion = region;
+  gLifeDay.wonBadge = badge;
+  if (gLifeDay.wonBadge != 0xFF) gDreamBadge = true;
+  lifeSaveDay();
+}
+void lifeOnScreen(bool on) {
+  if (!on) {   // nothing survives a screen-off
+    lifeVisitorClear();
+    gEmote = EMO_NONE; gReact.steps = 0; gNapUntil = gLookUntil = gShyUntil = 0;
+    return;
+  }
+  gLifeWakeAt = millis();
+  if (!pet.sleeping && !pet.isEgg() && pet.mood() == MOOD_SAD) lifeEmote(EMO_SWEAT);   // missed: sweat, never anger
+}
+
+// The battery yawn: a slow breath (BREATH, else IDLE) and the low-battery bubble.
+void lifeYawn() {
+  static const uint8_t c[] = { PMD_BREATH, PMD_IDLE };
+  lifeReact(c, 2, 1, PMD_IDLE);
+  lifeEmote(EMO_BATTERY);
+}
+// The berry ask: it stands and thinks of its favourite, in that berry's colour.
+void lifeBerryAsk() {
+  gEmoteBerry = pet.lovesBerry(0) ? 0 : pet.lovesBerry(1) ? 1 : 2;
+  lifeEmote(EMO_BERRY);
+}
+
+// Every loop: the clocks, the caps, the rolls. Draws nothing.
+void lifeTick(uint32_t now) {
+  static uint32_t last = 0, lastCheck = 0;
+  static int lastLevel = -1;
+  static int16_t lastSpecies = -2;
+  if (!gLifeLoaded) { lifeLoad(); gLifeRng.seed(rtcEpoch() ^ 0xA5A5F00Du); gLifeWakeAt = now; }
+  uint32_t dt = last ? now - last : 0;
+  last = now;
+  if (!screenOff && dt < 1000) gLifeOnMs += dt;
+  bool clk = pet.clockKnown();
+  uint16_t today = clk ? (uint16_t)(pet.lastSeenEpoch / 86400) : 0;
+  if (clk && gLifeDay.day != today) { lifeRollover(gLifeDay, today); lifeSaveDay(); }
+  if (gLifeDay.wonDay && clk && (gLifeDay.wonDay != today || pet.sleeping)) { gLifeDay.wonDay = 0; lifeSaveDay(); }
+  // the level is tracked with the screen off too, so a level gained in the
+  // dark is not celebrated as if it happened in front of you
+  int lv = pet.isEgg() ? -1 : pet.level();
+  if (pet.speciesId != lastSpecies) { lastSpecies = pet.speciesId; lastLevel = lv; }
+  bool levelUp = lv == lastLevel + 1;
+  lastLevel = lv;
+  if (screenOff) return;
+
+  bool home = uiCurrentScreen() == SCR_MAIN && !pet.awaitingStarter();
+  bool awake = !pet.isEgg() && !pet.sleeping && pet.ceremony == CER_NONE && !pet.evolving();
+  PetMood mood = pet.mood();
+
+  // the visitor leaves when the screen dims, it sleeps, or after 10 minutes
+  if (gVis.on && (dimStage >= 1 || pet.sleeping || now - gVis.t0 >= LIFE_VISIT_MAX_MS)) lifeVisitorLeave();
+  // the pet keeps to its side: it steps left when it stands in the visitor's way
+  if (gVis.on && gVis.phase != 2 && home && awake && !lifeReacting() && beh.mode != 1 && pmd.loaded) {
+    int lim = petClampX(petFitFor(pmd), lifeVisitPetX());
+    if (beh.x > lim + 3) { beh.mode = 1; beh.targetX = lim; beh.t0 = now; beh.until = now + 15000; }
+  }
+  if (gVis.on && gVis.phase == 1 && !gVis.greeted && home) {
+    gVis.greeted = true;
+    gLookRight = true; gLookUntil = now + 1200;   // it faces the newcomer ..
+    lifeEmote(EMO_EXCL);                           // .. once, for 1.2 s
+  }
+
+  // a level up seen happen (+1, not a jump): HOP and a note; ready to evolve: "!"
+  if (levelUp && home && awake) {
+    if (pet.wantEvolveButton()) {
+      static const uint8_t c[] = { PMD_POSE, PMD_HOP };
+      lifeReact(c, 2, 2, PMD_IDLE); lifeEmote(EMO_EXCL);
+    } else {
+      static const uint8_t c[] = { PMD_HOP };
+      lifeReact(c, 1, 2, PMD_IDLE); lifeEmote(EMO_NOTE);
+    }
+  }
+
+  if (!home || !awake) return;
+  // home again after a fight
+  if (gBattleReact) {
+    if (gBattleReact == 1) {
+      static const uint8_t c[] = { PMD_POSE, PMD_HOP };
+      lifeReact(c, 2, 2, PMD_IDLE); lifeEmote(EMO_NOTE);
+      gVicPoseAt = now;
+    } else {
+      static const uint8_t c[] = { PMD_HURT };
+      lifeReact(c, 1, 1, PMD_IDLE); lifeEmote(EMO_SWEAT);
+    }
+    gBattleReact = 0;
+  }
+  // its favourite berry, eaten: a hop and a note
+  if (gFavHopDue && !pet.eating()) {
+    gFavHopDue = false;
+    static const uint8_t c[] = { PMD_HOP };
+    lifeReact(c, 1, 1, PMD_IDLE); lifeEmote(EMO_NOTE);
+  }
+  // victory day: POSE then HOP, at most every 3 minutes
+  if (lifeVictoryToday() && mood == MOOD_HAPPY && !lifeReacting() && now - gVicPoseAt >= LIFE_VICTORY_GAP_MS) {
+    gVicPoseAt = now;
+    static const uint8_t c[] = { PMD_POSE, PMD_HOP };
+    lifeReact(c, 2, 1, PMD_HOP);
+  }
+  // the shimmer's own clock: every 45 s +- 10 s while it is due
+  if (lifeShimmerAllowed() && mood == MOOD_HAPPY) {
+    if (!gShimNext) gShimNext = now + LIFE_SHIMMER_EVERY_MS - LIFE_SHIMMER_JIT_MS + gLifeRng.next() % (2 * LIFE_SHIMMER_JIT_MS + 1);
+    if ((int32_t)(now - gShimNext) >= 0) {
+      gShimOn = true; gShimAt = now;
+      gShimNext = now + LIFE_SHIMMER_EVERY_MS - LIFE_SHIMMER_JIT_MS + gLifeRng.next() % (2 * LIFE_SHIMMER_JIT_MS + 1);
+    }
+  } else gShimNext = 0;
+
+  bool busy = uiSaying() || celebrating() || uiGreetHopping() || lifeGiftUp() || lifeDreaming() ||
+              feedMenuUntil || choiceKind || bathUntil || partyBannerUntil || releaseConfirm || menuOpen;
+  // anniversaries: the first look on or after the day
+  if (!busy && mood != MOOD_SAD) {
+    uint16_t st = gLifeAnniv.start;
+    uint32_t days = lifeDaysWith(gLifeAnniv, today);
+    if (st != gLifeAnniv.start) lifeSaveAnniv();
+    uint16_t due = clk ? lifeAnnivDue(gLifeAnniv, days) : 0;
+    if (due) { gLifeAnniv.day = due; lifeSaveAnniv(); lifeAnnivFire(due); return; }
+  }
+
+  if (now - lastCheck < LIFE_CHECK_MS) return;
+  lastCheck = now;
+  uint32_t sinceTap = msSince(now, lastInteract), sinceWake = now - gLifeWakeAt;
+  uint32_t epoch = pet.lastSeenEpoch;
+  uint8_t hour = (uint8_t)((epoch / 3600) % 24);
+  // a visitor
+  if (!gVis.on) {
+    LifeVisitCtx c;
+    c.home = home; c.screenOn = !screenOff; c.dimmed = dimStage >= 1; c.clockKnown = clk; c.hour = hour;
+    c.msSinceTap = sinceTap; c.msSinceWake = sinceWake;
+    c.asleep = pet.sleeping; c.egg = pet.isEgg(); c.evolving = pet.evolving(); c.evoReady = pet.wantEvolveButton();
+    c.ceremony = pet.ceremony != CER_NONE; c.sad = mood == MOOD_SAD; c.busy = busy || lifeReacting();
+    if (lifeVisitEligible(c) && lifeVisitRoll(gLifeDay, epoch, hour, gLifeRng.next()) && lifeVisitStart()) {
+      lifeVisitCount(gLifeDay, epoch);
+      lifeSaveDay();
+      return;
+    }
+  }
+  if (busy || gVis.on || mood != MOOD_HAPPY || dimStage >= 1 || lifeReacting() || !clk) return;
+  // a gift: good care, a minute after the hello, once a day
+  if (pet.lowestStat() >= LIFE_GIFT_CARE_MIN && sinceWake >= LIFE_GIFT_AFTER_WAKE_MS &&
+      lifeGiftRoll(gLifeDay, pet.bond, gLifeRng.next())) {
+    int pick = lifeGiftPick(bag.count(IT_POKEBALL), bag.count(IT_POTION), BAG_STACK_MAX);
+    gLifeDay.gifts++;            // given or skipped, today's chance is spent
+    if (pick >= 0) { gLifeDay.flags |= LF_FIRST_GIFT; lifeGiftStart(pick == 0 ? IT_POKEBALL : IT_POTION); }
+    lifeSaveDay();
+    return;
+  }
+  // the unprompted two share one budget: a yawn when the battery is low, else
+  // now and then its favourite berry
+  if (!lifeUnpromptedOk(gLifeUnpromptedAny, gLifeOnMs, gLifeUnpromptedAt)) return;
+  if (lifeYawnOk(batPercent(), batCharging())) {
+    lifeYawn();
+    gLifeUnpromptedAny = true; gLifeUnpromptedAt = gLifeOnMs;
+    return;
+  }
+  if (lifeBerryAskOk(gLifeDay, pet.berryKnown, pet.fullness) && gLifeRng.next() % LIFE_ASK_ODDS == 0) {
+    lifeBerryAsk();
+    gLifeDay.berryAsks++;
+    lifeSaveDay();
+    gLifeUnpromptedAny = true; gLifeUnpromptedAt = gLifeOnMs;
+  }
+}
+
+// Over the creature, before the tray: the shimmer, the victory badge, the gift,
+// the confetti and the one bubble. (The visitor is drawn before the creature.)
+void lifeDrawHome(uint32_t now) {
+  if (pet.isEgg() || pet.ceremony != CER_NONE || pet.evolving()) return;
+  lifeDrawShimmer(now);
+  lifeDrawVictory(now);
+  lifeDrawGift(now);
+  lifeDrawConfetti(now);
+  lifeDrawEmote(now);
+}
+
+// Where the creature stands, for the tests: the middle of its last drawn box.
+int lifePetCX() { return gPetBox.w > 0 ? gPetBox.x + gPetBox.w / 2 : CX; }
+int lifePetCY() { return gPetBox.w > 0 ? gPetBox.y + gPetBox.h / 2 : 240; }
+int lifePetTop() { return gPetBox.w > 0 ? gPetBox.y : 0; }
+int lifePetBottom() { return gPetBox.w > 0 ? gPetBox.y + gPetBox.h : 0; }
+
+// LIFE on the console: the day's caps and what has surfaced since boot.
+void lifePrint() {
+  Serial.printf("LIFE day=%u visits=%u last=%lu asks=%u gifts=%u flags=%u won=%u/%u/%u anniv=%u temper=%u onms=%lu vis=%d\n",
+                gLifeDay.day, gLifeDay.visits, (unsigned long)gLifeDay.lastVisitEpoch, gLifeDay.berryAsks,
+                gLifeDay.gifts, gLifeDay.flags, gLifeDay.wonDay, gLifeDay.wonRegion, gLifeDay.wonBadge,
+                gLifeAnniv.day, lifeTemperNow(), (unsigned long)gLifeOnMs, (int)lifeVisitorDex());
+  Serial.print("LIFE seen");
+  for (int i = 0; i < LB_COUNT; i++) Serial.printf(" %s=%lu", LIFE_B_NAME[i], (unsigned long)gLifeSeen[i]);
+  Serial.println();
+}
+
+// A tap on the visitor: it is a wild fight, through the WILD screen's own
+// EASY path (the bag, the catch, a full box) with this species.
+bool lifeVisitBattle() {
+  int16_t dex = gVis.dex;
+  lifeVisitorClear();
+  gWildForceDex = dex;
+  bool ok = startWildBattle(currentExploreRegion(), false);
+  gWildForceDex = 0;
+  return ok;
 }
 
 // sprite animado desde la SD: zoom entero por pixel, frames a su ritmo
@@ -10543,6 +14557,47 @@ void uiCareLabelRect(int i, const char *label, int *x, int *y, int *w, int *h) {
   *x = cx - *w / 2;
   *y = cy - 8;
 }
+// v13p: a care label's plate as drawn (drawCareArc: the label by its index,
+// padded by uiPlateText). The visitor's walk routes over the HYG one.
+void uiCareLabelPlateRect(int i, int *x, int *y, int *w, int *h) {
+  static const StrId L[4] = { S_BAR_FOOD, S_BAR_JOY, S_BAR_ENE, S_BAR_HYG };
+  const char *label = T(L[i & 3]);
+  int lx, ly, lw, lh; uiCareLabelRect(i & 3, label, &lx, &ly, &lw, &lh);
+  uiPlateTextRect(lx, ly, (int)strlen(label), 2, x, y, w, h);
+}
+
+// v13p2: draw something at a strength: uiFadeBegin keeps the pixels of a small
+// rect, the caller draws over them, and uiFadeEnd(a) mixes a/16 of the new
+// drawing with 16-a of what was there. The blend writes the canvas itself, so
+// it reports to the tile tracker (fbOp tag 25).
+#define FADE_MAX_PX (120 * 32)
+static uint16_t gFadeKeep[FADE_MAX_PX];
+static int gFadeX, gFadeY, gFadeW, gFadeH;
+bool uiFadeBegin(int x, int y, int w, int h) {
+  uint16_t *fb = gfx->getFramebuffer();
+  if (!fb || w <= 0 || h <= 0 || w * h > FADE_MAX_PX || x < 0 || y < 0 || x + w > 466 || y + h > 466) return false;
+  gFadeX = x; gFadeY = y; gFadeW = w; gFadeH = h;
+  for (int r = 0; r < h; r++) memcpy(gFadeKeep + r * w, fb + (size_t)(y + r) * 466 + x, (size_t)w * 2);
+  return true;
+}
+void uiFadeEnd(int a) {
+  uint16_t *fb = gfx->getFramebuffer();
+  if (!fb) return;
+  if (a < 0) a = 0; if (a > 16) a = 16;
+  const int b = 16 - a;
+  fbOp(gFadeX, gFadeY, gFadeW, gFadeH, 25, (uint32_t)a, 0, false);
+  for (int r = 0; r < gFadeH; r++) {
+    uint16_t *row = fb + (size_t)(gFadeY + r) * 466 + gFadeX; const uint16_t *k = gFadeKeep + r * gFadeW;
+    for (int c = 0; c < gFadeW; c++) {
+      uint16_t n = row[c], o = k[c];
+      if (n == o) continue;
+      int cr = (((n >> 11) & 31) * a + ((o >> 11) & 31) * b) >> 4;
+      int cg = (((n >> 5) & 63) * a + ((o >> 5) & 63) * b) >> 4;
+      int cb = ((n & 31) * a + (o & 31) * b) >> 4;
+      row[c] = (uint16_t)((cr << 11) | (cg << 5) | cb);
+    }
+  }
+}
 
 static void drawCareArc(int i, const char *label, uint8_t val) {
   int a0 = CARE_ARC[i][0], a1 = CARE_ARC[i][1];
@@ -10550,11 +14605,17 @@ static void drawCareArc(int i, const char *label, uint8_t val) {
   if (val) uiArc(CX, CY, CARE_R, a0, a0 + (a1 - a0) * val / 100, CARE_W, CARE_COL[i]);
   int lx, ly, lw, lh;
   uiCareLabelRect(i, label, &lx, &ly, &lw, &lh);
+  // v13p2: the HYG label makes way for a visitor walking past (fix C)
+  int fade = i == 3 ? uiHygLabelFade() : 16;
+  if (fade <= 0) return;
+  int px, py, pw, ph; uiPlateTextRect(lx, ly, (int)strlen(label), 2, &px, &py, &pw, &ph);
+  bool part = fade < 16 && uiFadeBegin(px, py, pw, ph);
   uiPlateText(lx, ly, (int)strlen(label), 2, val < CARE_LOW ? UI_TEXT_BAD : inkColor());
   gfx->setTextColor(val < CARE_LOW ? UI_TEXT_BAD : inkColor());
   gfx->setTextSize(2);
   gfx->setCursor(lx, ly);
   gfx->print(label);
+  if (part) uiFadeEnd(fade);
 }
 
 void drawBars() {
@@ -10567,11 +14628,44 @@ void drawBars() {
 void drawButtons() {
   for (int i = 0; i < BTN_COUNT; i++) {
     bool off = uiButtonDisabled(i);   // durmiendo solo funciona LUZ
-    int bx = buttons[i].cx - BTN_HALF, by = buttons[i].cy - BTN_HALF;
-    if (!pet.sleeping) gfx->fillRoundRect(bx, by, 2 * BTN_HALF, 2 * BTN_HALF, 16, UI_WHITE);
-    gfx->drawRoundRect(bx, by, 2 * BTN_HALF, 2 * BTN_HALF, 16, inkColor());
-    if (!off) drawMap(buttons[i].icon, 16, buttons[i].cx - 16, buttons[i].cy - 16, 2, false);
+    int tcx, tcy, half, isz; careTile(i, &tcx, &tcy, &half, &isz);
+    int bx = tcx - half, by = tcy - half, rad = 16;
+    // v13l: asleep, every tile is a flat dark plate with no rim. It used to be
+    // an empty outline over the tray, which read as faded boxes every night.
+    if (pet.sleeping) gfx->fillRoundRect(bx, by, 2 * half, 2 * half, rad, uiSleepTileFill());
+    else {
+      gfx->fillRoundRect(bx, by, 2 * half, 2 * half, rad, UI_WHITE);
+      gfx->drawRoundRect(bx, by, 2 * half, 2 * half, rad, inkColor());
+    }
+    // v13: 3x (48 px of map), not 2x: the glyph filled 29-37% of its 72 px
+    // tile and read as a small mark in a big box; the anchor is about half
+    int ix = tcx - 8 * isz, iy = tcy - 8 * isz;
+    // the food choice: the same white tile, holding a food instead (v13d)
+    const char *const *icon = (feedMenuUntil && !off) ? FEED_ICONS[i] : buttons[i].icon;
+    // v13d: a disabled tile keeps its picture, in the disabled ink. Empty
+    // outlines left a pre-reader four identical boxes and no way to tell
+    // which one was which -- the rule the battle gate set for the link BAG.
+    if (off) drawMapTint(icon, 16, ix, iy, isz, uiDisabledInk());
+    else drawMap(icon, 16, ix, iy, isz, false);
   }
+}
+
+// The one disabled ink: UI_DISABLED_TEXT on the light plates, and on the
+// night tray (the only place a care tile is disabled: asleep) a soft grey,
+// dimmed, still a picture a pre-reader can name. v13q: #9ca2bd, 5.1:1 on the
+// sleeping tile's plate (the house floor for text and icons is 4.5:1; the
+// old #8a90a8 was 4.2:1). v13q_test measures it; the awake ink stays brighter.
+#define UI_TILE_SLEEP 0x2989      // #2a3048: the sleeping tile, one step above the tray
+#define UI_TILE_SLEEP_INK 0x9D17  // #9ca2bd
+uint16_t uiSleepTileFill() { return UI_TILE_SLEEP; }
+uint16_t uiDisabledInk() { return gNight ? UI_TILE_SLEEP_INK : UI_DISABLED_TEXT; }
+
+// A map drawn in ONE colour: every non-transparent pixel in `col`, the
+// outline included, so a disabled picture is still the same shape.
+void drawMapTint(const char *const *map, int n, int x, int y, int s, uint16_t col) {
+  for (int r = 0; r < n; r++)
+    for (int c = 0; c < n; c++)
+      if (map[r][c] != '.') gfx->fillRect(x + c * s, y + r * s, s, s, col);
 }
 
 const char *eggMsg() {
@@ -10585,7 +14679,7 @@ const char *eggMsg() {
 const char *statusMsg() {
   if (pet.evolving()) return T(S_EVOLVING);
   if (bathUntil) return "Splish splash!";  // onomatopeya universal
-  if (pet.sleeping) return "Zzz...";
+  if (pet.sleeping || pet.drowsy()) return "Zzz...";
   if (pet.eating()) return T(S_EATING);
   if (pet.showHeart()) return T(S_LIKES);
   if (pet.fullness < 25) return T(S_HUNGRY);

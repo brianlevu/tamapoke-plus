@@ -115,13 +115,28 @@ int main(){
      "and nothing but the sentinel ever reaches certainty");
 
   // ---- level band ----------------------------------------------------------
-  ck(wildLevelMin(1,false)==1 && wildLevelMax(1,false)==6,
+  ck(wildLevelMin(1,1,false)==1 && wildLevelMax(1,1,false)==6,
      "a level 1 player meets 1-6");
-  ck(wildLevelMin(50,false)==45 && wildLevelMax(50,false)==55,
-     "and a level 50 player meets 45-55");
-  ck(wildLevelMax(100,false)==MAX_LEVEL, "the band never exceeds the level cap");
-  ck(wildLevelMin(50,true)==1 && wildLevelMax(50,true)==MAX_LEVEL,
-     "hard opens the whole ladder");
+  ck(wildLevelMin(50,70,false)==45 && wildLevelMax(50,70,false)==55,
+     "and a level 50 player meets 45-55, whatever the party");
+  ck(wildLevelMax(100,100,false)==MAX_LEVEL, "the band never exceeds the level cap");
+  // v13e: hard sits 2..8 over the team's best, never 1..100
+  ck(wildLevelMin(12,12,true)==14 && wildLevelMax(12,12,true)==20,
+     "hard, a level 12 team: 14-20 (it was 1-100)");
+  ck(wildLevelMin(12,40,true)==42 && wildLevelMax(12,40,true)==48,
+     "hard follows the team's best (a level 40 in the party): 42-48");
+  ck(wildLevelMin(95,95,true)==97 && wildLevelMax(95,95,true)==MAX_LEVEL &&
+     wildLevelMin(100,100,true)==MAX_LEVEL,
+     "hard clamps at the level cap");
+  {   // every team level: the band is never empty, always above the team, and
+      // at most 8 over it -- the whole-ladder band would fail all three
+    bool ok = true;
+    for (int t = 1; t <= MAX_LEVEL; t++) {
+      uint8_t lo = wildLevelMin(1,(uint8_t)t,true), hi = wildLevelMax(1,(uint8_t)t,true);
+      if (lo > hi || (t < MAX_LEVEL && lo <= t) || hi > t + 8) ok = false;
+    }
+    ck(ok, "for every team level 1-100, hard is a non-empty band above it, at most 8 over");
+  }
 
   // ---- drops per win -------------------------------------------------------
   ck(wildDropCount(false,29)==2 && wildDropCount(false,30)==1,

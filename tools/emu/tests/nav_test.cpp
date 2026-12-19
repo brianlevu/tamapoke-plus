@@ -19,6 +19,7 @@
 #include "party.h"
 #include "i18n.h"
 #include "items.h"
+#include "species.h"
 #include <string>
 #include <vector>
 #include <chrono>
@@ -35,7 +36,7 @@ uint8_t uiCurrentScreen(); int uiTileIndex(); void uiTileGo(int i);
 extern const char *const SCREEN_NAME[];
 extern bool gymOpen, gymPick, playerOpen, cardOpen, menuOpen, clockOpen, clockEdit, kbOpen,
             galleryOpen, galleryPick, releaseConfirm, gymHard, partyOpen;
-extern uint8_t gymRegion, galleryRegion, releaseStep;
+extern uint8_t gymRegion, galleryRegion, releaseStep, gymPage;
 void gymHeaderRects(int *pillTop, int *pillBot, int *rowTop);
 void gymRowRect(int i, int *x, int *y, int *w, int *h);
 void uiNavTabRect(int dir, int *x, int *y, int *w, int *h);
@@ -64,7 +65,12 @@ extern bool releaseLive, gNight;
 bool uiNavBackShown();
 void screenPowerWhy(bool off, const char *why);
 uint8_t uiPlayerMedalsPage();
-bool uiNavTabShown(int dir);
+const char *uiNavParentName();
+void uiNavStripRect(int *x, int *y, int *w, int *h);
+bool uiBarHintShowing(); uint8_t uiBarHintCount(); void uiBarHintReset(); uint32_t uiBarHintMs(); uint32_t uiBarHintAge();
+void uiBarHintRect(int *x, int *y, int *w, int *h); void uiBarHintHandTip(int *x, int *y);
+bool uiNavPulse(); int uiNavStripTop(); void setLang(Lang l);
+const char *uiNavStripName(int t);
 #include <cmath>
 // a point on the glass at radius r, angle a degrees clockwise from 12 o'clock
 static int rimX(double a, double r) { return (int)lround(233 + r * sin(a * M_PI / 180)); }
@@ -122,9 +128,6 @@ static void backCentre(int *x, int *y) {
 static void openKantoLadder() { goTile(5); gymPick = false; gymRegion = 0; pump(2); }
 
 const char *uiTileTabName(int i);
-void uiNavTabLabelBox(int dir, const char *name, int *x, int *w, int *pitch);
-void uiNavTabDrawnRect(int dir, int *x, int *y, int *w, int *h);
-int uiNavTabBorder();
 static const char *TEXTLOG = "nav_test_text.log";
 // What the last flushed frame printed: (y, text), from the emulator's text log.
 static std::vector<std::pair<int, std::string>> printed() {
@@ -176,77 +179,66 @@ int main() {
   // The guard itself: a drag ALONG the rim pages only when it starts on the
   // scrollbar's arc (4-5 o'clock). The same drag at 1-2 o'clock is a diagonal,
   // which the reader ignores -- it used to page from anywhere past radius 186.
+  // v13k R1: the Mart pages with its side tabs now and has no arc, so the
+  // positive case runs on the gym ladder, which keeps its arc for rows 6-8
+  openKantoLadder(); gymPage = 0; pump(2);
+  path(rimX(118, 210), rimY(118, 210), rimX(150, 210), rimY(150, 210), 400);
+  snprintf(msg, sizeof msg, "a drag along the scrollbar arc pages the gym ladder (page %u)", gymPage);
+  ck(gymOpen && !gymPick && gymPage == 1, msg);
   goTile(4); martPage = 1; pump(2);
   path(rimX(118, 210), rimY(118, 210), rimX(150, 210), rimY(150, 210), 400);
-  snprintf(msg, sizeof msg, "a drag along the scrollbar arc pages the Mart (page %u)", martPage);
-  ck(on("mart") && martPage != 1, msg);
+  snprintf(msg, sizeof msg, "...and the same drag on the Mart (tabs, no arc) pages nothing (page %u)", martPage);
+  ck(on("mart") && martPage == 1, msg);
   goTile(4); martPage = 1; pump(2);
   path(rimX(30, 210), rimY(30, 210), rimX(62, 210), rimY(62, 210), 400);
   snprintf(msg, sizeof msg, "...the same drag OFF the arc does not page (page %u, %s)", martPage, scr());
   ck(on("mart") && martPage == 1, msg);
   martPage = 0;
 
-  // ---- the side tabs are the swipes' tap twins ----
+  // ---- nav B (v13e): no side tabs. Their spots do nothing on any ring
+  // screen, the swipe is the way along the ring, and it BUMPS at both ends.
+  // (v11's tabs were the swipes' tap twins; Brian picked nav B knowing it
+  // drops them -- the dots in the strip are the visible cue now.)
   int tx, ty;
   goTile(2); tabCentre(-1, &tx, &ty); tap(tx, ty);
-  ck(uiTileIndex() == 1 && on("party"), "the pet's LEFT tab goes to PARTY");
+  ck(uiTileIndex() == 2 && on("main"), "home: a tap where the LEFT tab was stays home");
   goTile(2); tabCentre(1, &tx, &ty); tap(tx, ty);
-  ck(uiTileIndex() == 3 && on("explore"), "the pet's RIGHT tab goes to EXPLORE");
+  ck(uiTileIndex() == 2 && on("main"), "home: a tap where the RIGHT tab was stays home");
   goTile(4); tabCentre(-1, &tx, &ty); tap(tx, ty);
-  ck(uiTileIndex() == 3, "the Mart's left tab goes to EXPLORE");
-  goTile(4); tabCentre(1, &tx, &ty); tap(tx, ty);
-  ck(uiTileIndex() == 5, "the Mart's right tab goes to GYMS");
-  // drawn and hit from one predicate: no tab at either end of the axis
-  goTile(0);
-  ck(!uiNavTabShown(-1) && uiNavTabShown(1), "PLAYER shows a right tab and no left one");
-  goTile(6);
-  ck(uiNavTabShown(-1) && !uiNavTabShown(1), "DEX shows a left tab and no right one");
-  goTile(0); tabCentre(-1, &tx, &ty); tap(tx, ty);
-  ck(uiTileIndex() == 0 && on("player"), "PLAYER has no left tab: its spot does nothing");
-  goTile(6); tabCentre(1, &tx, &ty); tap(tx, ty);
-  ck(uiTileIndex() == 6, "DEX has no right tab: its spot does nothing");
+  ck(uiTileIndex() == 4, "the Mart: a tap where its left tab was stays");
+  goTile(2); path(130, 233, 330, 233, 300);
+  ck(uiTileIndex() == 1 && on("party"), "...while a swipe right from home goes to PARTY (the mechanism is live)");
+  goTile(4); path(330, 233, 130, 233, 300);
+  ck(uiTileIndex() == 5, "a swipe left from the Mart goes to GYMS");
+  goTile(0); path(130, 233, 330, 233, 300);
+  ck(uiTileIndex() == 0 && on("player"), "PLAYER is the left end: a swipe right bumps");
+  goTile(6); path(330, 233, 130, 233, 300);
+  ck(uiTileIndex() == 6, "DEX is the right end: a swipe left bumps");
 
-  // ---- one name per place: walk TILE[] in all six languages; each tab's word
-  // is in the title of the screen it opens (the pet's place name is its HOME
-  // label, under the care buttons). A trailing '.' marks a shortened name.
+  // ---- one name per place: walk TILE[] in all six languages; each ring
+  // screen's name is printed once, in its strip (y >= the strip's top), and
+  // fits that strip's chord with >= 6 px to spare on each side.
   {
-    bool ok = true; char why[200] = "";
-    for (int l = 0; l < LANG_COUNT && ok; l++) {
-      setLang((Lang)l);
-      for (int t = 0; t < 7 && ok; t++) {
-        std::string word = uiTileTabName(t);
-        if (!word.empty() && word.back() == '.') word.pop_back();
-        goTile(t); pump(2);
-        bool found = false;
-        for (auto &e : printed()) {
-          bool titleBand = t == 2 ? e.first >= 400 : e.first < 110;
-          if (titleBand && e.second.find(word) != std::string::npos) found = true;
-        }
-        if (!found) { ok = false; snprintf(why, sizeof why, " -- lang %d tile %d: \"%s\" not in its title", l, t, word.c_str()); }
-      }
-    }
-    setLang(LANG_EN);
-    snprintf(msg, sizeof msg, "every tab's word is in its destination's title, in all six languages%s", why);
-    ck(ok, msg);
-    // and every label keeps >= 3 px inside the drawn tab's 2 px border
-    bool pad = true; char pw[160] = "";
+    bool ok = true, pad = true; char why[200] = "", pw[160] = "";
     for (int l = 0; l < LANG_COUNT; l++) {
       setLang((Lang)l);
-      for (int t = 0; t < 7; t++) for (int dir : { -1, 1 }) {
-        int dx, dy, dw, dh; uiNavTabDrawnRect(dir, &dx, &dy, &dw, &dh);
-        (void)dy; (void)dh;
-        int bd = uiNavTabBorder();
-        int lx, lw, pitch; uiNavTabLabelBox(dir, uiTileTabName(t), &lx, &lw, &pitch);
-        (void)pitch;
-        if (lx - (dx + bd) < 3 || (dx + dw - bd) - (lx + lw) < 3) {
-          if (pad) snprintf(pw, sizeof pw, " -- lang %d \"%s\" pads %d/%d", l, uiTileTabName(t),
-                            lx - (dx + bd), (dx + dw - bd) - (lx + lw));
-          pad = false;
-        }
+      for (int t = 0; t < 7; t++) {
+        goTile(t); pump(2);
+        std::string word = uiNavStripName(t);   // v13p: on its tile, so a tabbed screen's page ("ME 1/8") is in it
+        int sx, sy, sw, sh; uiNavStripRect(&sx, &sy, &sw, &sh);
+        int n = 0;
+        for (auto &e : printed()) if (e.first >= sy && e.second == word) n++;
+        if (n != 1 && ok) { ok = false; snprintf(why, sizeof why, " -- lang %d tile %d: \"%s\" printed %d times in its strip", l, t, word.c_str(), n); }
+        // the name's row is y 414..427: the chord at its bottom row
+        int dy = 427 - 233, half = (int)sqrt(233.0 * 233 - dy * dy);
+        int w = (int)word.size() * 12 - 2;
+        if (w / 2 > half - 6 && pad) { pad = false; snprintf(pw, sizeof pw, " -- lang %d \"%s\" is %d px, the chord %d", l, word.c_str(), w, 2 * half); }
       }
     }
     setLang(LANG_EN);
-    snprintf(msg, sizeof msg, "every tab label keeps >= 3 px of padding in all six languages%s", pw);
+    snprintf(msg, sizeof msg, "every ring screen's name is printed once in its strip, in all six languages%s", why);
+    ck(ok, msg);
+    snprintf(msg, sizeof msg, "every strip name fits the glass with >= 6 px each side in all six languages%s", pw);
     ck(pad, msg);
   }
 
@@ -267,17 +259,27 @@ int main() {
     for (const P &sp : PAGED) {
       std::vector<uint16_t> a, b;
       int elsewhere = 0, inside = 0, fx = -1, fy = -1;
+      std::vector<int> barRows;
       for (int k = 0; k < 2; k++) {
         screenPowerWhy(false, "test"); lastInteract = millis();
         sp.open(); sp.page(k); lastRender = 0; pump(1); lastRender = 0; pump(1);
         std::vector<uint16_t> &v = k ? b : a;
         v.assign(gfx->buffer(), gfx->buffer() + 466 * 466);
+        // v13p (design review 1): the bar's own label carries the page
+        // ("MART 1/4", "DEX 1/18"), as the brief asks; a tap there is BACK on
+        // every page, so its rows are a label, not an indicator under a thumb.
+        // Only a strip line holding "n/N" is let off; the dots and anything else are not.
+        for (auto &e : printed()) if (e.first >= 400 && e.second.find('/') != std::string::npos) barRows.push_back(e.first);
       }
       for (int y = 0; y < 466; y++)
         for (int x = 0; x < 466; x++) {
           if (a[y * 466 + x] == b[y * 466 + x]) continue;
           int dx = x - 233, dy = y - 233;
           bool inBack = x >= bx && x < bx + bw && y >= by && y < by + bh && dx * dx + dy * dy <= 214 * 214;
+          // v13f: ME's medals page names itself (and its count) in the ring strip's
+          // name row; ring strips have no BACK, so that row is no indicator under a thumb
+          if (inBack && !strcmp(sp.name, "player") && y >= 410 && y < 430) continue;
+          { bool bar = false; for (int ry : barRows) if (y >= ry && y < ry + 14) bar = true; if (inBack && bar) continue; }
           if (inBack) { if (!inside++) { fx = x; fy = y; } }
           else elsewhere++;
         }
@@ -308,7 +310,6 @@ int main() {
       { "card",     [] { clean(); cardOpen = true; cardPage = 0; } },
       { "card 1",   [] { clean(); cardOpen = true; cardPage = 1; } },
       { "card 2",   [] { clean(); cardOpen = true; cardPage = 2; } },
-      { "card 3",   [] { clean(); cardOpen = true; cardPage = 3; } },
     };
     int bx, by, bw, bh; uiNavBackRect(&bx, &by, &bw, &bh);
     int bad = 0, shown = 0; char first[160] = "";
@@ -323,7 +324,8 @@ int main() {
         if (sscanf(line, "%d\t%d\t%d\t%15[^\t]\t%255[^\n]", &sz, &x, &y, col, txt) < 5) continue;
         int w = (int)strlen(txt) * 6 * sz, h = 8 * sz;
         bool in = x < bx + bw && bx < x + w && y < by + bh && by < y + h;
-        if (in && strcmp(txt, T(S_NAV_BACK))) {
+        // v13e (I2): the strip's second line, the parent's name, is part of BACK
+        if (in && strcmp(txt, T(S_NAV_BACK)) && strcmp(txt, uiNavParentName())) {
           if (!bad++) snprintf(first, sizeof first, " -- %s: \"%s\" at %d,%d size %d", sc.name, txt, x, y, sz);
         }
       }
@@ -332,29 +334,38 @@ int main() {
     movePickOpen = false; galleryOpen = false; playerPage = 0; cardPage = 0;
     clean();
     snprintf(msg, sizeof msg, "no text but BACK's own label inside its hit rect, on %d screens with a pill%s", shown, first);
-    ck(bad == 0 && shown >= 12, msg);
+    // v13e: the ring screens (player, party, explore, mart, gympick,
+    // dexpick, medals) have no BACK under nav B, so 6 of the 13 show it
+    ck(bad == 0 && shown >= 6, msg);   // v13e: 6 -- the card lost its 4th page (D6)
   }
 
-  // ...and the tile axis dots: on every tile with a BACK pill, fill the hit
-  // rect with a sentinel colour, draw the dots, and see that none landed there
+  // ...and the tile axis dots: on every INSIDE screen of a tile (one with
+  // BACK: a region's dex grid, a gym ladder, a party sheet), fill the screen
+  // with a sentinel colour, draw the dots, and see that none landed anywhere --
+  // dots belong to the ring (v13e). The ring itself must draw them.
   {
-    int bx, by, bw, bh; uiNavBackRect(&bx, &by, &bw, &bh);
-    int worst = 0, at = -1, tiles = 0;
-    for (int t = 0; t < 7; t++) {
-      goTile(t);
+    int worst = 0, tiles = 0; const char *at = "";
+    struct In { const char *name; void (*open)(); };
+    static const In INSIDE[] = {
+      { "gallery", [] { goTile(6); galleryPick = false; galleryDirty = true; pump(2); } },
+      { "gym",     [] { openKantoLadder(); } },
+    };
+    for (auto &in : INSIDE) {
+      in.open();
       if (!uiNavBackShown()) continue;
       tiles++;
-      gfx->fillRect(bx, by, bw, bh, 0xF81F);
+      gfx->fillRect(0, 0, 466, 466, 0xF81F);
       uiDrawTileDots();
       int n = 0;
-      for (int y = by; y < by + bh && y < 466; y++)
-        for (int x = bx; x < bx + bw; x++) if (gfx->buffer()[y * 466 + x] != 0xF81F) n++;
-      if (n > worst) { worst = n; at = t; }
+      for (int i = 0; i < 466 * 466; i++) if (gfx->buffer()[i] != 0xF81F) n++;
+      if (n > worst) { worst = n; at = in.name; }
     }
+    goTile(1); gfx->fillRect(0, 0, 466, 466, 0xF81F); uiDrawTileDots();
+    int ring = 0; for (int i = 0; i < 466 * 466; i++) if (gfx->buffer()[i] != 0xF81F) ring++;
     clean();
-    snprintf(msg, sizeof msg, "the tile dots draw nothing inside the BACK hit rect on the %d tiles with a pill (worst %d px, tile %d)",
-             tiles, worst, at);
-    ck(worst == 0 && tiles >= 5, msg);
+    snprintf(msg, sizeof msg, "the tile dots draw nothing on the %d inside screens (worst %d px, %s), and %d px on PARTY",
+             tiles, worst, at, ring);
+    ck(worst == 0 && tiles == 2 && ring > 1000, msg);
   }
 
   // ---- the colour rule itself: green = do it, red = cannot be undone, and a
@@ -395,7 +406,10 @@ int main() {
       int scrimRows = 0;
       for (int y = 100; y <= 120; y += 2) if (fb[y * 466 + 233] == scrim && fb[y * 466 + 180] == scrim) scrimRows++;
       uint16_t white = fb[(by - 20) * 466 + 233];          // the panel, above the buttons
-      uint16_t left = fb[(by + 6) * 466 + x1 + bw / 2], right = fb[(by + 6) * 466 + x2 + bw / 2];
+      // each button's fill: on its middle row, 12 px in from its left end (v13:
+      // the buttons are 60 px pills centred in their 94 px hit rects, so the
+      // hit rect's top rows are panel now, and the label sits at the centre)
+      uint16_t left = fb[(by + bh / 2) * 466 + x1 + 12], right = fb[(by + bh / 2) * 466 + x2 + 12];
       uint16_t gap = fb[(by + bh / 2) * 466 + (x1 + bw + x2) / 2];
       // and nothing drawn over it: the BACK pill (y 388..432) would cross the gap
       uint16_t lowGap = fb[400 * 466 + (x1 + bw + x2) / 2];
@@ -430,7 +444,9 @@ int main() {
   int bx, by;
   backCentre(&bx, &by);
   goTile(4); tap(bx, by);
-  ck(on("main"), "the Mart's BACK pill returns to the pet");
+  ck(on("mart"), "the Mart is on the ring: a tap where BACK was stays (nav B)");
+  goTile(4); path(233, 150, 233, 330, 300);
+  ck(on("main"), "...and a swipe down from the Mart returns to the pet");
   openKantoLadder();
   ck(on("gym"), "on the Kanto ladder");
   tap(bx, by);
@@ -453,8 +469,11 @@ int main() {
     tap(233, ry + rh + 3);
     ck(on("gym"), "ladder: a tap in the gap between rows stays");
   }
+  tap(120, 396);
+  ck(on("gym"), "ladder: a tap low on the glass beside BACK's column, above the strip, stays");
+  // I2 (v13e): the whole strip is BACK, not just the old pill's column
   tap(120, 430);
-  ck(on("gym"), "ladder: a tap low on the glass beside the pill stays");
+  ck(!on("gym"), "ladder: a tap on the strip far left of the old pill goes back");
   openKantoLadder();
   uint8_t r0 = gymRegion;
   path(233, 330, 233, 150, 300);
@@ -480,6 +499,120 @@ int main() {
   ck(on("card"), "card: tapping the body stays");
   tap(bx, by);
   ck(on("main"), "card: BACK returns to the pet");
+
+
+  // ---- v13g (USE BAR, option B): the first 3 refused sideways swipes inside
+  // point at the bar; the 4th is the plain nudge and pulse again ----
+  {
+    printf("== v13g: a refused sideways swipe inside says \"use the bar\" (3 per boot)\n");
+    uiBarHintReset();
+    auto settle = [](int ms) { emuFreezeClock(true); for (int t = 0; t < ms; t += 50) { emuClockStep(50); loop(); } emuFreezeClock(false); };
+    // never on a ring screen: a sideways swipe there pages
+    goTile(2);
+    path(330, 250, 130, 250, 300);
+    ck(!uiBarHintShowing() && uiBarHintCount() == 0, "ring: a sideways swipe pages, and no bar hint (count 0)");
+    goTile(1);
+    path(130, 250, 330, 250, 300);
+    path(330, 250, 130, 250, 300);
+    ck(!uiBarHintShowing() && uiBarHintCount() == 0, "ring: on PARTY either way, no bar hint either");
+    // an inside screen: the pet's card
+    goTile(2); path(233, 330, 233, 150, 300);
+    ck(on("card") && uiNavBackShown(), "the card is an inside screen with the strip");
+    for (int i = 1; i <= 4; i++) {
+      settle(1600);
+      path(330, 250, 130, 250, 300);
+      bool show = uiBarHintShowing();
+      char m[200];
+      snprintf(m, sizeof m, "refused swipe %d: still on the card, BACK pulses, and the bar hint is %s", i, i <= 3 ? "up" : "NOT up (3 per boot)");
+      ck(on("card") && uiNavPulse() && show == (i <= 3), m);
+      if (i == 1) {
+        // what it draws: the toast's words at size 2, on the glass, over the strip
+        auto P = printed();
+        int found = 0;
+        for (auto &t : P) if (t.second == "SWIPE DOWN OR TAP") found++;
+        ck(found == 1, "the toast says SWIPE DOWN OR TAP");
+        settle(300);   // at rest: risen, the hand up
+        int bx, by, bw, bh; uiBarHintRect(&bx, &by, &bw, &bh);
+        ck(by + bh < uiNavStripTop(), "the toast sits above the strip");
+        uint16_t fill = gfx->buffer()[(by + bh / 2) * 466 + bx + 8];
+        ck(fill == UI_INK, "in uiDrawNavHint's ink (white type on it)");
+        int tx, ty; uiBarHintHandTip(&tx, &ty);
+        int lx, ly, lw, lh; uiNavBackRect(&lx, &ly, &lw, &lh);
+        ck(tx >= lx && tx < lx + lw && ty >= ly && ty < ly + lh, "the hand's fingertip is on BACK's hit area");
+        uint16_t hand = gfx->buffer()[(ty - 30) * 466 + tx];
+        ck(hand == UI_WHITE, "and the hand is drawn there, pointing down at it");
+        // every language's toast fits the glass at size 2
+        Lang was = gLang;
+        int worst = 0;
+        for (int l = 0; l < 6; l++) {
+          setLang((Lang)l);
+          uiBarHintRect(&bx, &by, &bw, &bh);
+          // the round ends' outer points and the straight edge's four ends
+          int pts[6][2] = { { bx, by + bh / 2 }, { bx + bw - 1, by + bh / 2 },
+                            { bx + bh / 2, by }, { bx + bw - 1 - bh / 2, by },
+                            { bx + bh / 2, by + bh - 1 }, { bx + bw - 1 - bh / 2, by + bh - 1 } };
+          for (auto &q : pts) {
+            int r = (int)ceil(sqrt(pow(q[0] - 233.0, 2) + pow(q[1] - 233.0, 2)));
+            if (r > worst) worst = r;
+          }
+        }
+        setLang(was);
+        snprintf(m, sizeof m, "in all 6 languages the toast stays within r 221 (worst r %d)", worst);
+        ck(worst <= 221, m);
+        // v13g: it goes by itself at BAR_HINT_MS (1.5 s), with no tap: still up
+        // 50 ms before, gone 50 ms after, and its words leave the frame
+        ck(uiBarHintMs() >= 1400 && uiBarHintMs() <= 1600, "the hint is set to show for about 1.5 s");
+        emuFreezeClock(true);
+        while (uiBarHintShowing() && uiBarHintAge() + 50 < uiBarHintMs()) { emuClockStep(10); loop(); }
+        snprintf(m, sizeof m, "at %u ms (50 ms before its time) it is still up, on the card", (unsigned)uiBarHintAge());
+        ck(uiBarHintShowing() && uiBarHintAge() + 50 >= uiBarHintMs() && on("card"), m);
+        for (int t = 0; t < 100; t += 10) { emuClockStep(10); loop(); }
+        ck(!uiBarHintShowing() && on("card"), "50 ms after 1.5 s it has gone by itself, with no tap, still on the card");
+        for (int t = 0; t < 150; t += 10) { emuClockStep(10); loop(); }   // the next frame (100 ms at rest)
+        int left = 0;
+        for (auto &t : printed()) if (t.second == "SWIPE DOWN OR TAP") left++;
+        ck(left == 0, "and by the next frame its words have left the screen");
+        emuFreezeClock(false);
+      }
+      if (i == 2) {
+        // it takes no taps: BACK under it still goes back
+        int x, y; backCentre(&x, &y);
+        tap(x, y);
+        ck(on("main") && !uiBarHintShowing(), "while it shows, BACK still goes back (and the hint goes with the tap)");
+        path(233, 330, 233, 150, 300);
+        ck(on("card"), "(back to the card)");
+      }
+      if (i == 3) {
+        tap(233, 250);
+        ck(on("card") && !uiBarHintShowing(), "a tap anywhere else puts it away, and stays on the card");
+      }
+    }
+    settle(1600);
+    ck(!uiBarHintShowing(), "and it never comes back by itself");
+    // the dex gallery's grid is drawn only when dirty: its expiry must still
+    // take the toast off the glass, not leave its last frame standing
+    uiBarHintReset();
+    goTile(6); galleryPick = false; galleryDirty = true; pump(2);
+    ck(on("gallery") && uiNavBackShown(), "the dex gallery is an inside screen with the strip");
+    path(330, 250, 130, 250, 300);
+    ck(on("gallery") && uiBarHintShowing(), "a refused swipe there raises the bar hint");
+    emuFreezeClock(true);
+    for (int t = 0; t < 400; t += 10) { emuClockStep(10); loop(); }
+    {
+      int up = 0;
+      for (auto &t : printed()) if (t.second == "SWIPE DOWN OR TAP") up++;
+      ck(up == 1, "(its words are on the gallery's frame)");
+    }
+    while (uiBarHintShowing()) { emuClockStep(10); loop(); }
+    for (int t = 0; t < 200; t += 10) { emuClockStep(10); loop(); }
+    {
+      int left = 0;
+      for (auto &t : printed()) if (t.second == "SWIPE DOWN OR TAP") left++;
+      ck(left == 0 && on("gallery"), "when it expires the gallery redraws: its words leave the screen");
+    }
+    emuFreezeClock(false);
+    clean();
+  }
 
   // ---- where back is refused, it says so ----
   goTile(2); openKeyboard(); pump(2);
@@ -551,6 +684,21 @@ int main() {
       sc.open();
       pump(2);
       std::string at = scr();
+      // v13e, nav B: a ring screen's way out is the swipe its dots show, not
+      // a label. It must show the strip's dots and a swipe down must leave.
+      if (uiTileIndex() >= 0 && !uiNavBackShown() && !partyPick) {
+        int sx, sy, sw, sh; uiNavStripRect(&sx, &sy, &sw, &sh);
+        bool strip = false;
+        for (auto &e : printed()) if (e.first >= sy && e.second == uiNavStripName(uiTileIndex())) strip = true;
+        std::string before = sig();
+        path(233, 150, 233, 330, 300); pump(2);
+        bool left = sig() != before;
+        char m[200];
+        snprintf(m, sizeof m, "%-40s (%s): a ring screen: %s, and a swipe down %s", sc.name, at.c_str(),
+                 strip ? "its name is in the strip" : "NO STRIP", left ? ("goes to " + sig()).c_str() : "STAYS");
+        ck(strip && left, m);
+        continue;
+      }
       // every printed string with its box, from this frame's log
       struct P { int sz, x, y; std::string t; };
       std::vector<P> ps;
@@ -566,8 +714,6 @@ int main() {
       for (auto &q : ps) {
         bool hit = false;
         for (auto *n : named) if (q.t == n) hit = true;
-        for (int d = -1; d <= 1; d += 2)
-          if (uiNavTabShown(d) && uiTileIndex() >= 0 && q.t == uiTileTabName(uiTileIndex() + d)) hit = true;
         if (hit) exits.push_back(q);
       }
       bool left = false; std::string how = "no exit label printed";

@@ -139,10 +139,14 @@ int main(){
   }
   ck(ok, "every banked creature keeps its species, level, IVs and nickname");
   ck(pty.slots[2].medals == 5, "and the medals it earned in life");
+  // v13q: not empty any more -- a record that knows nothing is handed its
+  // level's set on load (repairEmptyMoves), never garbage from the old stride
   bool freshMoves = true;
-  for (int i = 0; i < 4; i++)
-    if (pty.slots[i].moves[0] || pty.slots[i].moves[3]) freshMoves = false;
-  ck(freshMoves, "the moveset a pre-moves save never had comes up empty, not garbage");
+  for (int i = 0; i < 4; i++) {
+    uint8_t want[MOVE_SLOTS]; defaultMovesFor(pty.slots[i].dex, (uint8_t)pty.slots[i].level, want);
+    if (memcmp(pty.slots[i].moves, want, MOVE_SLOTS) || !want[0]) freshMoves = false;
+  }
+  ck(freshMoves, "the moveset a pre-moves save never had comes up as its level's learnset, not garbage");
   ck(pty.slots[1].shiny, "a banked shiny is still shiny");
   ck(pty.boxCount() == 0, "the box, which did not exist then, comes up empty");
 

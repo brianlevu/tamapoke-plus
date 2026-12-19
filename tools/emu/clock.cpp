@@ -31,6 +31,12 @@ void emuFreezeClock(bool on) {
 // way: a "900 ms swipe" is then 900 ms to the gesture reader however long each
 // rendered frame takes on a loaded machine.
 void emuClockStep(uint32_t ms) { if (g_frozen) g_frozenMs += ms; }
+// Freeze the clock AT ms: every --shot pins it before setup() (v13b, and the
+// battle lane before it), so a shot is the same bytes every run. A shot that
+// read the wall clock moved with the host's speed: evolving, pet_idle,
+// x_poops, x_game and the battle idle poses all differed between two runs.
+void emuClockPin(uint32_t ms) { g_frozen = true; g_frozenMs = ms; }
+bool emuClockFrozen() { return g_frozen; }
 
 void emuSetTimeScale(uint32_t s) { g_timeScale = s ? s : 1; }
 uint32_t emuTimeScale() { return g_timeScale; }

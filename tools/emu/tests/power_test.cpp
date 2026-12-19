@@ -47,7 +47,7 @@ void startBattle(int16_t dex, uint8_t lvl);
 void uiButtonAt(int i, int *cx, int *cy, int *half);
 int uiSafeHalfWidth(int y);
 int uiSafeHalfWidthFor(int y0, int y1);
-void uiBatteryBox(int *x, int *y, int *w, int *h);
+void uiBatteryBox(int *x, int *y, int *w, int *h); void uiBatteryBoltRect(int *x, int *y, int *w, int *h);
 void uiSaveWarnBox(int *x, int *y, int *w, int *h);
 void drawBattery();
 extern int g_emuBatPct; extern bool g_emuBatCharging;
@@ -322,7 +322,7 @@ int main(){
 
   // ---- the battery percentage: readable and inside the round glass
   struct { int pct; bool chg; const char *txt; } cases[] = {
-    { 5, false, "5%" }, { 22, false, "22%" }, { 100, false, "100%" }, { 100, true, "100%" }, { -1, false, "--" } };
+    { 5, false, "5%" }, { 22, false, "22%" }, { 100, false, "100%" }, { 100, true, "100%" /* not printed: v13q */ }, { -1, false, "--" } };
   for (auto &c : cases) {
     g_emuBatPct = c.pct; g_emuBatCharging = c.chg;
     int x, y, w, h; uiBatteryBox(&x, &y, &w, &h);
@@ -339,6 +339,17 @@ int main(){
     ck(y + h < 52, what);
     gfx->tlog.clear();
     drawBattery();
+    if (c.chg) {
+      // v13q: on the charger no number prints (the gauge reads high there);
+      // the bolt stands in the text's place, inside the box and the chord
+      int bx, by, bw, bh; uiBatteryBoltRect(&bx, &by, &bw, &bh);
+      int bhalf = uiSafeHalfWidthFor(by, by + bh);
+      snprintf(what, sizeof what, "battery %s charging: no number prints (tlog \"%.20s\"), the bolt %d..%d ends the box at %d, inside the chord, the group centred",
+               c.txt, gfx->tlog.c_str(), bx, bx + bw, x + w);
+      ck(gfx->tlog.empty() && bx + bw == x + w && bx >= x && bx >= 233 - bhalf && bx + bw <= 233 + bhalf &&
+         abs(2 * x + w - 2 * 233) <= 1, what);
+      continue;
+    }
     // size \t x \t y \t colour \t text
     int ts = 0, tx = 0, ty = 0; unsigned col = 0; char t[32] = {0};
     bool got = sscanf(gfx->tlog.c_str(), "%d\t%d\t%d\t%u\t%31s", &ts, &tx, &ty, &col, t) == 5;

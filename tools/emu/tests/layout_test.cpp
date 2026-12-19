@@ -55,6 +55,7 @@ void onTap(int16_t x, int16_t y);
 void uiConfirmRects(int *b1x, int *b2x, int *y, int *w, int *h);
 void uiEggPillRect(int *x, int *y, int *w, int *h, bool hitArea);
 void uiEvolveButtonRect(int *x, int *y, int *w, int *h);
+void uiEvolvePillRect(int *x, int *y, int *w, int *h); int uiEvolveHitBottom(); int uiPetTopMin();
 void uiCelebrationBand(int *top, int *bot);
 int uiPetGround();
 int uiTileDotY();
@@ -62,6 +63,9 @@ void uiButtonAt(int i, int *cx, int *cy, int *half);
 int uiCareButtonAt(int x, int y);
 int uiSafeHalfWidth(int y);
 int btlYouSpriteTop(int *foePlateBottom);
+void btlMenuCellRect(int i, int *x, int *y, int *w, int *h);
+void btlMsgBoxRect(int *x, int *y, int *w, int *h);
+void btlPlateRect(uint8_t who, int *x, int *y, int *w, int *h);
 extern Arduino_Canvas *gfx;
 extern Party party;
 extern bool partyOpen, boxOpen, pickOpen;
@@ -184,13 +188,15 @@ static void setLevel(Pet &p, int lvl) { p.ageMinutes = (uint32_t)(lvl - 1) * MIN
 static uint16_t px(int x, int y) { return gfx->buffer()[y * 466 + x]; }
 static uint16_t rgb(int r, int g, int b) { return (uint16_t)(((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)); }
 
-// B1: every slot's name is printed WHOLE, at least 14 px tall, with 3 px of
-// clear tile between its glyphs and the tile's outline. The outline is found
-// in the frame itself (scanning in from outside the tile along its centre
-// row), so the check does not trust a radius constant.
+// B1, D7 (v13e): a ring slot is the creature at ~2x over its level -- no name
+// (the opened card names it). Per slot: the name is printed NOWHERE on the
+// ring; "Lv.N" is; the creature's pixels (anything but the slot's white, the
+// ink, the page and the shiny star) number > 150, stand >= 30 px tall (the old
+// 1x thumbnail was ~20) and all sit 2+ px inside the tile's outline, which is
+// found in the frame itself (scanning in from outside along its centre row).
 static void slotNameChecks(const char *what, const std::vector<std::string> &names, int shinySlot) {
   auto L = shot();
-  int bad = 0, whole = 0;
+  int bad = 0, okSlots = 0;
   std::string first;
   for (int i = 0; i < (int)names.size(); i++) {
     int cx, cy;
@@ -199,10 +205,27 @@ static void slotNameChecks(const char *what, const std::vector<std::string> &nam
     while (x > cx && px(x, cy) != 0x2946) x--;    // the outline, UI_INK
     while (x > cx && px(x, cy) == 0x2946) x--;
     int rIn = x - cx;              // last non-outline column inside the tile
-    const Txt *nm = nullptr;
-    for (auto &t : L) if (t.s == names[i]) { double dx = t.x - cx, dy = t.y - cy; if (dx*dx + dy*dy < 70*70) nm = &t; }
-    if (!nm) { bad++; if (first.empty()) first = "'" + names[i] + "' not printed whole"; continue; }
-    whole++;
+    bool named = false, lv = false;
+    for (auto &t : L) {
+      if (t.s == names[i]) named = true;
+      double dx = t.x - cx, dy = t.y - cy;
+      if (t.s.rfind("Lv.", 0) == 0 && dx*dx + dy*dy < 50*50) lv = true;
+    }
+    if (named) { bad++; if (first.empty()) first = "'" + names[i] + "' is printed on the ring"; continue; }
+    if (!lv) { bad++; if (first.empty()) first = names[i] + " has no Lv. in its slot"; continue; }
+    int n = 0, out = 0, top = 999, bot = -1;
+    for (int yy = cy - rIn; yy <= cy + rIn; yy++) for (int xx = cx - rIn; xx <= cx + rIn; xx++) {
+      uint16_t c = px(xx, yy);
+      if (c == 0xFFFF || c == 0x2946 || c == 0xF77C || c == 0xED07) continue;
+      double d = sqrt((double)(xx - cx) * (xx - cx) + (double)(yy - cy) * (yy - cy));
+      if (d > rIn) continue;
+      n++; if (yy < top) top = yy; if (yy > bot) bot = yy;
+      if (d > rIn - 2) out++;
+    }
+    if (n < 150 || bot - top + 1 < 30 || out) {
+      bad++; if (first.empty()) { char b[160]; snprintf(b, sizeof b, "%s: %d creature px, %d tall, %d within 2 px of the outline", names[i].c_str(), n, bot - top + 1, out); first = b; }
+      continue;
+    }
     {   // the shiny star (UI_BAR_WARN) sits inside the tile, 3+ px off the outline
       int star = 0, near = 0;
       for (int yy = cy - 60; yy <= cy + 60; yy++) for (int xx = cx - 60; xx <= cx + 60; xx++) {
@@ -210,18 +233,52 @@ static void slotNameChecks(const char *what, const std::vector<std::string> &nam
         double d = sqrt((double)(xx - cx) * (xx - cx) + (double)(yy - cy) * (yy - cy));
         if (d <= rIn + 2) { star++; if (d > rIn - 3) near++; }
       }
-      if (near) { bad++; if (first.empty()) first = names[i] + "'s shiny star touches the outline"; }
-      if (i == shinySlot && !star) { bad++; if (first.empty()) first = "no shiny star drawn on " + names[i]; }
+      if (near) { bad++; if (first.empty()) first = names[i] + "'s shiny star touches the outline"; continue; }
+      if (i == shinySlot && !star) { bad++; if (first.empty()) first = "no shiny star drawn on " + names[i]; continue; }
     }
-    if (nm->h() < 14) { bad++; if (first.empty()) first = names[i] + " under 14 px tall"; }
-    int x0 = nm->x, x1 = nm->x + nm->ink() - 1, y0 = nm->y, y1 = nm->y + 7 * nm->size - 1;
-    for (int yy : { y0, y1 }) for (int xx : { x0, x1 }) {
-      double d = sqrt((double)(xx - cx) * (xx - cx) + (double)(yy - cy) * (yy - cy));
-      if (d > rIn - 3) { bad++; if (first.empty()) { char b[120]; snprintf(b, sizeof b, "%s corner %.1f px from centre, tile clear to %d", names[i].c_str(), d, rIn); first = b; } }
-    }
+    okSlots++;
   }
-  char m[240];
-  snprintf(m, sizeof m, "%s: %d/%d names whole, >=14 px, 3 px inside the tile, shiny star inside%s%s", what, whole,
+  char m[260];
+  snprintf(m, sizeof m, "%s: %d/%d slots are a 2x creature over Lv., no name, inside the tile, shiny star inside%s%s", what, okSlots,
+           (int)names.size(), first.empty() ? "" : " -- ", first.c_str());
+  ck(bad == 0, m);
+}
+
+// v13k (NAVSYS 3b = S): the box is two shelves, not a ring. Each slot: no
+// name printed, its Lv. inside its own hit rect, a creature of >= 150 px and
+// >= 30 px tall inside that rect, the shiny star inside the shiny one's rect.
+void boxSlotRect(int i, int *x, int *y, int *w, int *h);
+static void boxShelfChecks(const char *what, const std::vector<std::string> &names, int shinySlot) {
+  auto L = shot();
+  int bad = 0, okSlots = 0;
+  std::string first;
+  for (int i = 0; i < (int)names.size(); i++) {
+    int x0, y0, w, h; boxSlotRect(i, &x0, &y0, &w, &h);
+    bool named = false, lv = false;
+    for (auto &t : L) {
+      if (t.s == names[i]) named = true;
+      if (t.s.rfind("Lv.", 0) == 0 && t.x >= x0 && t.x < x0 + w && t.y >= y0 && t.y < y0 + h) lv = true;
+    }
+    if (named) { bad++; if (first.empty()) first = "'" + names[i] + "' is printed on the shelf"; continue; }
+    if (!lv) { bad++; if (first.empty()) first = names[i] + " has no Lv. in its slot"; continue; }
+    int n = 0, top = 999, bot = -1, star = 0;
+    for (int yy = y0; yy < y0 + h; yy++) for (int xx = x0; xx < x0 + w; xx++) {
+      uint16_t c = px(xx, yy);
+      if (c == 0xED07) { star++; continue; }
+      // the page, the shelf (176,204,238), white, ink, and the shadow's darkened page/shelf are not the creature
+      if (c == 0xFFFF || c == 0x2946 || c == 0xF77C || c == 0xB67D) continue;
+      if (yy > y0 + h - 30) continue;   // the shelf lip and the Lv. band
+      n++; if (yy < top) top = yy; if (yy > bot) bot = yy;
+    }
+    if (n < 150 || bot - top + 1 < 30) {
+      bad++; if (first.empty()) { char b[160]; snprintf(b, sizeof b, "%s: %d creature px, %d tall", names[i].c_str(), n, bot - top + 1); first = b; }
+      continue;
+    }
+    if (i == shinySlot && !star) { bad++; if (first.empty()) first = "no shiny star drawn on " + names[i]; continue; }
+    okSlots++;
+  }
+  char m[260];
+  snprintf(m, sizeof m, "%s: %d/%d slots are a creature over Lv., no name, inside its slot, shiny star inside%s%s", what, okSlots,
            (int)names.size(), first.empty() ? "" : " -- ", first.c_str());
   ck(bad == 0, m);
 }
@@ -298,8 +355,15 @@ int main(){
     screenChecks("main screen with EVOLVE", V);
     int bx, by, bw, bh;
     uiEvolveButtonRect(&bx, &by, &bw, &bh);
-    ck(by > uiPetGround(), "EVOLVE starts below the creature's feet (it covered its head at y 172)");
-    ck(by >= uiPetGround() + 100, "and below the care row, not between it and the creature");
+    {   // v13g: above the creature's head, in the status line's band; it covered
+        // the head at y 172 (v12), the strip at 410 (v13e), the care row at 360 (v13f)
+      int px0, py0, pw, ph; uiEvolvePillRect(&px0, &py0, &pw, &ph);
+      ck(py0 + ph <= uiPetTopMin(), "EVOLVE is drawn above the highest row any creature reaches (PET_TOP_MIN)");
+      ck(by + bh - 1 == uiEvolveHitBottom() && by <= py0 && by + bh >= py0 + ph, "its hit area holds the drawing and ends at the creature's tallest pose");
+      int high = 466;
+      for (int i = 0; i < 4; i++) { int cx, cy, half; uiButtonAt(i, &cx, &cy, &half); if (cy - half < high) high = cy - half; }
+      ck(by + bh <= high, "and nowhere near the care row's tiles");
+    }
     int clash = 0;
     for (auto &t : V)
       if (t.s.find("EVOLVE") == std::string::npos && overlaps(t.x, t.y, t.w(), t.h(), bx, by, bw, bh)) clash++;
@@ -407,9 +471,37 @@ int main(){
     int top = btlYouSpriteTop(&plate);
     printf("      your sprite top y %d, foe plate bottom y %d\n", top, plate);
     if (top < 0) ck(true, "(no sprite pack here: sprite clamp not exercised)");
-    else ck(top >= plate, "ELLOMEGA's top row is below the foe's plate (it reached y 90)");
+    else ck(top >= plate + 16, "ELLOMEGA's top row is 16 px or more below the foe's plate (it reached y 90, then 4 px off)");
     btlMenu = 1;   // moves
     screenChecks("battle moves", shot());
+    btlMenu = 0;
+  }
+
+  // ---- v13: the battle's own rects on the glass. The bottom-row cells (PARTY,
+  // RUN) reached x 113/353 at y 432, where the glass is ~121 px either side of
+  // the centre; the wild message box ran to y 440 at x 68-398. Each rounded
+  // rect's corner (its arc's 45-degree point) must be inside r 221: 8 px in
+  // from the r 229 glass line, because at r 227 (the old row, x 113 at y 432)
+  // the corner reads as cut by the bezel even though it is technically on.
+  {
+    auto onGlass = [](int x, int y, int w, int h, int rad) {
+      int in = (int)ceil(rad * 0.29);
+      int xs[2] = { x + in, x + w - 1 - in }, ys[2] = { y + in, y + h - 1 - in };
+      double worst = 0;
+      for (int a = 0; a < 2; a++) for (int b = 0; b < 2; b++)
+        worst = std::max(worst, sqrt((xs[a] + 0.5 - 233) * (xs[a] + 0.5 - 233) + (ys[b] + 0.5 - 233) * (ys[b] + 0.5 - 233)));
+      return worst;
+    };
+    double w = 0; char m[200];
+    for (int i = 0; i < 4; i++) { int x, y, cw, ch; btlMenuCellRect(i, &x, &y, &cw, &ch); w = std::max(w, onGlass(x, y, cw, ch, 16)); }
+    snprintf(m, sizeof m, "battle menu: all four cells' corners inside r 221 (worst r %.1f)", w);
+    ck(w <= 221, m);
+    { int x, y, bw, bh; btlMsgBoxRect(&x, &y, &bw, &bh); w = onGlass(x, y, bw, bh, 18);
+      snprintf(m, sizeof m, "battle message box %d,%d %dx%d: corners inside r 221 (r %.1f)", x, y, bw, bh, w); ck(w <= 221, m); }
+    double pw = 0;
+    for (int k = 0; k < 2; k++) { int x, y, bw, bh; btlPlateRect((uint8_t)k, &x, &y, &bw, &bh); pw = std::max(pw, onGlass(x, y, bw, bh, 10)); }
+    snprintf(m, sizeof m, "battle HP plates: corners inside r 221 (worst r %.1f)", pw);
+    ck(pw <= 221, m);
   }
 
   // ---- battle sprites stay on the glass in EVERY animation frame: the foe's
@@ -421,7 +513,7 @@ int main(){
     struct Foe { int16_t dex; const char *name; };
     static const Foe TALL[] = { { 71, "VICTREEBEL" }, { 6, "CHARIZARD" }, { 130, "GYARADOS" } };
     static const char *KIND[4] = { "lunge", "flinch", "faint", "rise" };
-    static const uint32_t DUR[4] = { 2 * 260, 420, 700, 420 };
+    static const uint32_t DUR[4] = { 300 + 40, 300 + 40, 700, 420 };   // BTL_LUNGE_MS, BTL_HIT_MS, FAINT, ENTER
     int worstPx = 0; double worstR = 0; char where[120] = "none";
     int frames = 0, spriteFrames = 0;
     emuFreezeClock(true);
@@ -468,7 +560,7 @@ int main(){
     ck(worstPx == 0 && spriteFrames > frames / 2, m);
   }
 
-  // ---- B1: party and box names whole, inside the tile
+  // ---- B1 / D7: party and box slots: the creature over its level, inside the tile
   {
     battleOpen = false;
     static const int16_t LONG[6] = { 740, 662, 806, 6, 94, 130 };   // CRABOMINABLE, FLETCHINDER, BLACEPHALON, ...
@@ -482,12 +574,25 @@ int main(){
     }
     partyOpen = true; boxOpen = false;
     slotNameChecks("party ring", nm, 1);
-    {   // three long names and three EMPTY slots: the empty label is held to
-        // the same rule (its "- empty -" once ran 4 px past the ring)
+    {   // three long names and three EMPTY slots. v13d: an empty slot is a
+        // faint ball outline with no word (its "- empty -" once ran 4 px
+        // past the ring; "empty" was the one lowercase slot word)
       std::vector<std::string> half(nm.begin(), nm.begin() + 3);
       PartyMon none;
-      for (int i = 3; i < 6; i++) { party.replaceAt(i, none); half.push_back(T(S_PARTY_EMPTY)); }
+      for (int i = 3; i < 6; i++) party.replaceAt(i, none);
       slotNameChecks("party ring, half empty", half, 1);
+      auto L = shot();
+      int worded = 0, ball = 999;
+      for (int i = 3; i < 6; i++) {
+        int cx, cy; partySlotPos(i, &cx, &cy);
+        for (auto &t : L) { double dx = t.x - cx, dy = t.y - cy; if (dx*dx + dy*dy < 50*50) worded++; }
+        int n = 0;
+        for (int yy = cy - 30; yy <= cy + 30; yy++) for (int xx = cx - 30; xx <= cx + 30; xx++) if (px(xx, yy) == 0x8C2E) n++;
+        if (n < ball) ball = n;
+      }
+      char eb[160];
+      snprintf(eb, sizeof eb, "empty party slots: no words in them (%d texts), each a ball outline (fewest %d px of it)", worded, ball);
+      ck(worded == 0 && ball > 150, eb);
       for (int i = 3; i < 6; i++) {
         PartyMon m; m.dex = LONG[i]; m.level = 100; m.ivAtk = m.ivDef = m.ivSpe = m.ivHp = 20;
         if (i == 5) snprintf(m.nick, sizeof m.nick, "%s", "ABCDEFGHIJK");
@@ -497,7 +602,7 @@ int main(){
     for (int i = 0; i < 6; i++) { party.box[i] = party.slots[5 - i]; }
     std::vector<std::string> bn(nm.rbegin(), nm.rend());
     boxOpen = true; boxPage = 0; boxSwapFrom = 0;
-    slotNameChecks("box ring", bn, 4);
+    boxShelfChecks("box shelves", bn, 4);
     boxOpen = false; partyOpen = false;
   }
 
@@ -542,13 +647,13 @@ int main(){
     pickDefault(6); pickOpen = true;
     auto L = shot();
     int cards = 0, small = 0, spill = 0; std::string first;
+    void uiPickCellRect(int i, int *x, int *y, int *w, int *h);
+    // v13k: every cell on page 0 from the sketch's own rects (a long name is
+    // printed a letter at a time, so a name lookup would miss its card)
     for (int i = 0; i < 6; i++) {
-      const char *nm = DEX_TBL[PICK[i]].name;
-      const Txt *t = nullptr;
-      for (auto &u : L) if (u.s.rfind(std::string(nm).substr(0, 8), 0) == 0 && u.size >= 2) t = &u;
-      if (!t) continue;
+      char nm[16]; snprintf(nm, sizeof nm, "cell %d", i);
+      int ox, oy, ow, oh; uiPickCellRect(i, &ox, &oy, &ow, &oh);
       cards++;
-      int ox = t->x - 8, oy = t->y - 6;            // the name sits at the card's (8, 6)
       const uint16_t bg = 0xF77C;                 // UI_BG_DAY, a chosen card's fill
       int top = 999, bot = -1, l = 999, r = -1;
       for (int y = oy + 24; y < oy + 74; y++) for (int x = ox + 3; x < ox + 50; x++)
@@ -563,35 +668,39 @@ int main(){
              cards, first.empty() ? "" : " -- ", first.c_str());
     // the live pet takes the first card, so five of these six share page 0
     ck(cards >= 5 && small == 0 && spill == 0, m);
-    // and the typing has a cue that is not colour: its name, in text, on the card
+    // v13o: the typing is coloured dots now (v13o_test pins them); no type
+    // word is printed on a card any more
     int typed = 0;
     for (int i = 0; i < 6; i++) {
       const DexEntry &d = DEX_TBL[PICK[i]];
-      std::string a = std::string(typeName(d.type1)).substr(0, 3);
-      for (auto &u : L) if (u.s.find(a) != std::string::npos && u.size >= 2) { typed++; break; }
+      for (int t = 0; t < 2; t++) {
+        uint8_t ty = t ? d.type2 : d.type1; if (ty == T_NONE) continue;
+        std::string a = std::string(typeName(ty)).substr(0, 3);
+        for (auto &u : L) if (u.s.find(a) != std::string::npos && u.size >= 2 && u.s.rfind("Lv.", 0) != 0 && u.s != d.name) typed++;
+      }
     }
-    ck(typed >= 5, "and each card names its typing in text, not by colour alone");
-    // a single type is named in FULL (PIKACHU: ELECTRIC, not ELE), and no
-    // text on a card comes within 6 px of its right edge
-    int full = 0, singles = 0, tight = 0; std::string tfirst;
+    ck(typed == 0, "and no card prints a type word (the typing is dots, v13o)");
+    // no text on a card comes within 6 px of its right edge
+    int singles = 0, tight = 0; std::string tfirst;
     for (int i = 0; i < 6; i++) {
       const DexEntry &d = DEX_TBL[PICK[i]];
       const Txt *nmT = nullptr;
       for (auto &u : L) if (u.s.rfind(std::string(d.name).substr(0, 8), 0) == 0 && u.size >= 2) nmT = &u;
       if (!nmT) continue;
-      int ox = nmT->x - 8, oy = nmT->y - 6;
-      if (d.type2 == T_NONE) {
-        singles++;
-        for (auto &u : L) if (u.s == typeName(d.type1) && u.y > oy && u.y < oy + 74 && u.x > ox && u.x < ox + 150) full++;
-      }
+      // v13k: the card is the sketch's cell holding the name (never a copy of its size)
+      int ox = -1, oy = -1, ow = 0, oh = 0;
+      for (int c = 0; c < 6; c++) { int x, y, w, h; uiPickCellRect(c, &x, &y, &w, &h);
+        if (nmT->x >= x && nmT->x < x + w && nmT->y >= y && nmT->y < y + 20) { ox = x; oy = y; ow = w; oh = h; } }
+      if (ox < 0) continue;
+      singles++;
       for (auto &u : L)
-        if (u.y >= oy && u.y < oy + 74 && u.x >= ox && u.x < ox + 150 && u.x + u.ink() > ox + 150 - 6) {
+        if (u.y >= oy && u.y < oy + oh && u.x >= ox && u.x < ox + ow && u.x + u.ink() > ox + ow - 6) {
           tight++; if (tfirst.empty()) tfirst = u.s; }
     }
     char m2[160];
-    snprintf(m2, sizeof m2, "single types named in full (%d/%d), nothing within 6 px of a card's edge%s%s",
-             full, singles, tfirst.empty() ? "" : " -- ", tfirst.c_str());
-    ck(singles > 0 && full == singles && tight == 0, m2);
+    snprintf(m2, sizeof m2, "%d cards checked, nothing within 6 px of a card's edge%s%s",
+             singles, tfirst.empty() ? "" : " -- ", tfirst.c_str());
+    ck(singles > 0 && tight == 0, m2);
     pickOpen = false;
   }
 
@@ -753,37 +862,10 @@ int main(){
     ck(apart, "and the title never overlaps the menu mark");
   }
 
-  // ---- the care labels keep out of the side tabs: none inside a tab's hit
-  // rect, and >= 8 px from the drawn tab (FOOD sat 4 px under it, its top
-  // inside the hit rect), in every language
-  {
-    bool ok = true; char why[200] = "";
-    StrId ids[4] = { S_BAR_FOOD, S_BAR_JOY, S_BAR_ENE, S_BAR_HYG };
-    for (int l = 0; l < LANG_COUNT; l++) {
-      setLang((Lang)l);
-      for (int i = 0; i < 4; i++) {
-        int x, y, w, h; uiCareLabelRect(i, T(ids[i]), &x, &y, &w, &h);
-        for (int dir : { -1, 1 }) {
-          int hx, hy, hw, hh; uiNavTabRect(dir, &hx, &hy, &hw, &hh);
-          int dx, dy, dw, dh; uiNavTabDrawnRect(dir, &dx, &dy, &dw, &dh);
-          bool inHit = x < hx + hw && hx < x + w && y < hy + hh && hy < y + h;
-          // gap to the drawn tab: the larger of the horizontal and vertical gaps
-          int gx = x >= dx + dw ? x - (dx + dw) : dx >= x + w ? dx - (x + w) : -1;
-          int gy = y >= dy + dh ? y - (dy + dh) : dy >= y + h ? dy - (y + h) : -1;
-          int gap = gx > gy ? gx : gy;
-          if ((inHit || gap < 8) && ok) {
-            ok = false;
-            snprintf(why, sizeof why, " -- lang %d \"%s\" at y %d..%d: %s, gap %d", l, T(ids[i]), y, y + h - 1,
-                     inHit ? "inside a tab's hit rect" : "clear of the hit rect", gap);
-          }
-        }
-      }
-    }
-    setLang(LANG_EN);
-    char m[260];
-    snprintf(m, sizeof m, "care labels: none in a tab's hit rect, all >= 8 px from the drawn tab%s", why);
-    ck(ok, m);
-  }
+  // ---- (retired v13e) the care labels kept out of the home screen's side
+  // tabs. Nav B removed those tabs (navalt_test holds every ring screen free
+  // of them); the side-tab shape now lives only on the box, as its page tabs,
+  // where v13e_test checks them against the slot ring instead.
 
   // ---- the rename keyboard: every key wholly on the glass (the visual gate
   // measured Y 23% and OK 12% off it when the keys were a square 6x5 grid)

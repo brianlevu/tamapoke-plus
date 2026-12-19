@@ -6,6 +6,7 @@
 #include <map>
 #include <string>
 #include <vector>
+#include <iterator>
 
 typedef std::map<std::string, std::vector<uint8_t>> NvsStore;
 inline NvsStore &nvs() { static NvsStore s; return s; }
@@ -33,14 +34,44 @@ inline bool nvsCanWrite() {
 void nvsLoad(const char *path);
 void nvsSave(const char *path);
 
+// NAMESPACES, as on a board. The save's namespace, "tamapoke", keeps its bare
+// keys, so every existing save file and test reads exactly as before; any
+// other namespace (the USB death record's "usbdeath") stores "ns/key". clear()
+// and remove() stay inside their namespace, so WIPE here, as on a board,
+// cannot touch another namespace -- and nothing in one can shadow the save.
+#define NVS_SAVE_NS "tamapoke"
+inline bool nvsKeyInNs(const std::string &key, const std::string &ns) {
+  if (ns == NVS_SAVE_NS) return key.find('/') == std::string::npos;
+  return key.size() > ns.size() && key.compare(0, ns.size(), ns) == 0 && key[ns.size()] == '/';
+}
+
 class Preferences {
+  std::string ns_ = NVS_SAVE_NS;
+  struct Store {
+    Preferences &p;
+    std::vector<uint8_t> &operator[](const char *k) { return p.raw()[p.key(k)]; }
+    size_t count(const char *k) { return p.raw().count(p.key(k)); }
+    NvsStore::iterator find(const char *k) { return p.raw().find(p.key(k)); }
+    NvsStore::iterator end() { return p.raw().end(); }
+  };
+  NvsStore &raw() { return nvs(); }
 public:
-  NvsStore &kv = nvs();
-  bool begin(const char *, bool = false) { nvsStale() = false; return true; }
+  Store kv{ *this };
+  std::string key(const char *k) const { return ns_ == NVS_SAVE_NS ? std::string(k) : ns_ + "/" + k; }
+  bool begin(const char *ns, bool = false) { ns_ = ns ? ns : NVS_SAVE_NS; nvsStale() = false; return true; }
   void end() {}
   // Returns false and erases nothing when the write is refused, as
   // Preferences::clear() does on a board (nvs_erase_all or nvs_commit failed).
-  bool clear() { if (!nvsCanWrite()) return false; kv.clear(); return true; }
+  bool clear() {
+    if (!nvsCanWrite()) return false;
+    for (auto it = raw().begin(); it != raw().end();)
+      it = nvsKeyInNs(it->first, ns_) ? raw().erase(it) : std::next(it);
+    return true;
+  }
+  bool remove(const char *k) {
+    if (!nvsCanWrite()) return false;
+    return raw().erase(key(k)) != 0;
+  }
   bool isKey(const char *k) { return kv.count(k) != 0; }
 
   template <typename T> size_t putT(const char *k, T v) {

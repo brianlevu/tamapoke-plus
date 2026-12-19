@@ -40,6 +40,8 @@ PALETTE = {
     'L': '#6f7cb8',  # lavanda sombra
     's': '#aab0bc',  # gris canon
     'S': '#787e8c',  # gris sombra
+    'v': '#9c5ad0',  # violeta (caramelo)
+    'V': '#6c3fa0',  # violeta sombra
 }
 
 W = H = 32
@@ -415,13 +417,36 @@ def heart():
 # ------------------------------------------------------------ iconos botones
 
 def icon_food():
-    g = G(16)
-    g.disk(8, 9.5, 5.2, 4.8, 'r', 'R')
-    g.px(8, 3, 'C'); g.px(8, 4, 'C')
-    g.px(10, 3, 'g'); g.px(11, 3, 'g'); g.px(11, 2, 'g')
-    g.outline()
-    g.px(6, 7, 'w'); g.px(5, 8, 'w')
-    return g.rows()
+    # v13u option 1: the FEED tile is ONE big berry, drawn by the care row's
+    # own rules (LIGHT, BATH, TRAIN): one object, a 1 px ink outline, one hue
+    # with its lower-right shade, a white shine at the upper left. The v13r
+    # bowl of three berries was four floating pieces in eleven colours, and
+    # Brian found it looked "so much different to other icon".
+    # The red and the leaf are the Cheri food's, so the tile ties to the food
+    # choice it opens, but the silhouette is not one of the four foods, so the
+    # tile visibly changes when the choice opens.
+    # The shine is a CUT-OUT ('.'), not 'w': white on the awake tile, and a
+    # hole in the one-colour asleep tile (drawMapTint), so the night plate is
+    # still a shiny berry with two leaves rather than a plain disc.
+    # food_test measures the style rules and the asleep shape on the frame.
+    return [
+        "................",
+        ".......kk.kkk...",
+        "......kgkkgggk..",
+        ".....kgggkggk...",
+        "......kkkkkk....",
+        "....kkrrrrrkk...",
+        "...kr..rrrrrRk..",
+        "..kr.rrrrrrrRRk.",
+        "..krrrrrrrrrRRk.",
+        "..krrrrrrrrrRRk.",
+        "..krrrrrrrrRRRk.",
+        "..krrrrrrrRRRRk.",
+        "...krrrrrRRRRk..",
+        "...kkrrRRRRRkk..",
+        ".....kkkkkkk....",
+        "................",
+    ]
 
 
 def icon_play():
@@ -445,36 +470,100 @@ def icon_light():
     return g.rows()
 
 
+def icon_berry_red():
+    # v13r option B: the red food is a CHERI-style twin berry on a stem.
+    # Hand-drawn at 16 px: each food has its own silhouette AND its own
+    # colour (food_test measures both on the rendered tile).
+    return [
+        "........kk......",
+        ".......kggkk....",
+        "........kgGGk...",
+        ".......kGkkk....",
+        "......kGGk......",
+        "......kGkGk.....",
+        ".....kGk.kGk....",
+        "...kkGk..kGkk...",
+        "..krrrk..krrrk..",
+        ".krwrrrkkrwrrrk.",
+        "krwrrrrRrwrrrrRk",
+        "krrrrrRRrrrrrRRk",
+        "krrrrRRRrrrrRRRk",
+        ".krrRRRkkrrRRRk.",
+        "..kRRRk..kRRRk..",
+        "...kkk....kkk...",
+    ]
+
+
 def icon_berry_blue():
-    g = G(16)
-    g.disk(8, 9.5, 5.2, 4.8, 'b', 'B')
-    g.px(8, 3, 'C'); g.px(8, 4, 'C')
-    g.px(10, 3, 'g'); g.px(11, 2, 'g')
-    g.outline()
-    g.px(6, 7, 'w'); g.px(5, 8, 'w')
-    return g.rows()
+    # v13r option B: the blue food is an ORAN-style round berry with a leafy crown.
+    # Hand-drawn at 16 px: each food has its own silhouette AND its own
+    # colour (food_test measures both on the rendered tile).
+    return [
+        "........k.......",
+        ".......kCk......",
+        "....kk.kCk.kk...",
+        "....kgkkCkkgk...",
+        ".....kgGgGgk....",
+        "....kbbgGgBBk...",
+        "...kbwbBBBBBBk..",
+        "..kbwbBBBBBBBNk.",
+        "..kbbBBBBBBBNNk.",
+        ".kbBBBBBBBBNNNk.",
+        ".kBBBBBBBBNNNNk.",
+        "..kBBBBBBNNNNk..",
+        "..kBBBBBNNNNNk..",
+        "...kBBBNNNNNk...",
+        "....kkNNNNkk....",
+        "......kkkk......",
+    ]
 
 
 def icon_berry_green():
-    g = G(16)
-    g.disk(8, 9.5, 5.2, 4.8, 'g', 'G')
-    g.px(8, 3, 'C'); g.px(8, 4, 'C')
-    g.px(10, 3, 't'); g.px(11, 2, 't')
-    g.outline()
-    g.px(6, 7, 'w'); g.px(5, 8, 'w')
-    return g.rows()
+    # v13r option B: the green food is a WEPEAR-style pear berry with two leaves.
+    # Hand-drawn at 16 px: each food has its own silhouette AND its own
+    # colour (food_test measures both on the rendered tile).
+    return [
+        "........k.......",
+        ".......kCk.kkk..",
+        "..kkk..kCkkgggk.",
+        ".kgggkkkCkgGGk..",
+        "..kgGGkkCkkkk...",
+        "...kkkgGGGk.....",
+        ".....kgGGGdk....",
+        "....kgGGGGdk....",
+        "...kgwGGGGGdk...",
+        "..kgwGGGGGGGdk..",
+        "..kgGGGGGGGddk..",
+        ".kgGGGGGGGGdddk.",
+        ".kgGGGGGGGddddk.",
+        "..kGGGGGGddddk..",
+        "...kkGGddddkk...",
+        ".....kkkkkk.....",
+    ]
 
 
 def icon_candy():
-    g = G(16)
-    g.disk(8, 8, 4.4, 3.6, 'p', 'P')
-    # envoltorio: picos a los lados
-    g.px(2, 6, 'p'); g.px(2, 8, 'p'); g.px(2, 10, 'p'); g.rect(3, 7, 3, 9, 'p')
-    g.px(13, 6, 'p'); g.px(13, 8, 'p'); g.px(13, 10, 'p'); g.rect(12, 7, 12, 9, 'p')
-    g.outline()
-    g.px(7, 6, 'w'); g.px(6, 7, 'w')
-    g.px(8, 8, 'P'); g.px(9, 9, 'P')
-    return g.rows()
+    # v13r option B: the sweet is a POKE PUFF: violet frosting, a cherry on top.
+    # Hand-drawn at 16 px: each food has its own silhouette AND its own
+    # colour (food_test measures both on the rendered tile).
+    return [
+        ".......kk.......",
+        "......krrk......",
+        ".....krwrRk.....",
+        ".....kkrRkk.....",
+        "....kvvvvVVk....",
+        "...kkvlvvVVkk...",
+        "..kvvvvvvvvVVk..",
+        ".kkvlvvvvvvVVkk.",
+        "kvvvvvvvvvvvvVVk",
+        "kvVvvVvvVvvVVVVk",
+        ".kyycyycyycYYck.",
+        ".kyycyycyycYYck.",
+        "..kycyycyycYYk..",
+        "..kycyycyycYYk..",
+        "..kycyycyycYYk..",
+        "...kkkkkkkkkk...",
+    ]
 
 
 def icon_clean():
@@ -513,6 +602,7 @@ SPRITES = {
     "ICON_LIGHT": icon_light(),
     "ICON_CLEAN": icon_clean(),
     "ICON_TRAIN": icon_train(),
+    "ICON_BERRY_R": icon_berry_red(),
     "ICON_BERRY_B": icon_berry_blue(),
     "ICON_BERRY_G": icon_berry_green(),
     "ICON_CANDY": icon_candy(),
@@ -609,6 +699,10 @@ UI_COLORS = {
     'UI_TEXT_OK': '#21783b', 'UI_TEXT_WARN': '#935706',
     'UI_TEXT_BAD': '#bd301b',
     'UI_TRACK': '#d8d2bd',
+    # Text on a DISABLED chip (the battle bag / switch cells, filled UI_TRACK).
+    # The old grey #838183 was 2.59:1 there; this is 4.67:1 and still reads as
+    # dimmer than UI_INK (9.75:1) beside the dimmed fill.
+    'UI_DISABLED_TEXT': '#5a595a',
     'UI_GROOVE_DAY': '#2a2a36', 'UI_GROOVE_NIGHT': '#d8dcf0',
     'UI_SCROLL_DAY': '#8d8573', 'UI_SCROLL_NIGHT': '#6b7188',
     'UI_BAR_OK': '#58b868', 'UI_BAR_WARN': '#e8a23c', 'UI_BAR_BAD': '#e8503a',

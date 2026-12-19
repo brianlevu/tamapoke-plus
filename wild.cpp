@@ -45,14 +45,16 @@ uint8_t wildCaptureChance(uint8_t rarity, uint16_t hp, uint16_t maxHp,
   return chance > 95 ? 95 : (uint8_t)chance;
 }
 
-uint8_t wildLevelMin(uint8_t playerLevel, bool hard) {
-  if (hard) return 1;
+static uint8_t wildCap(uint16_t v) { return v < 1 ? 1 : v > MAX_LEVEL ? MAX_LEVEL : (uint8_t)v; }
+
+uint8_t wildLevelMin(uint8_t playerLevel, uint8_t teamTop, bool hard) {
+  if (hard) return wildCap((uint16_t)teamTop + WILD_HARD_ABOVE_MIN);
   return playerLevel > WILD_LEVEL_SPREAD
              ? (uint8_t)(playerLevel - WILD_LEVEL_SPREAD) : 1;
 }
 
-uint8_t wildLevelMax(uint8_t playerLevel, bool hard) {
-  if (hard) return MAX_LEVEL;
+uint8_t wildLevelMax(uint8_t playerLevel, uint8_t teamTop, bool hard) {
+  if (hard) return wildCap((uint16_t)teamTop + WILD_HARD_ABOVE_MAX);
   uint16_t top = (uint16_t)playerLevel + WILD_LEVEL_SPREAD;
   return top > MAX_LEVEL ? MAX_LEVEL : (uint8_t)top;
 }

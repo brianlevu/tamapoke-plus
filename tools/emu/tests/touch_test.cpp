@@ -58,8 +58,10 @@ extern bool pickOpen, pickHard; extern uint8_t pickTrainer; extern uint16_t squa
 uint8_t squadCap(uint8_t idx, bool hard);
 uint8_t pickChosen(); uint8_t pickCandidates(); void pickDefault(uint8_t);
 extern uint8_t pickPage;
-#define PICK_X(i) (78 + ((i) % 2) * 160)
-#define PICK_Y(i) (86 + ((i) / 2) * 80)
+// v13k: the picker's cells from the sketch, never a copy of its layout (trap 3)
+void uiPickCellRect(int i, int *x, int *y, int *w, int *h);
+static int PICK_X(int i) { int x, y, w, h; uiPickCellRect(i, &x, &y, &w, &h); return x; }
+static int PICK_Y(int i) { int x, y, w, h; uiPickCellRect(i, &x, &y, &w, &h); return y; }
 #define BTL_CELL_X(i) (69 + ((i) % 2) * 168)
 #define BTL_CELL_Y(i) (286 + ((i) / 2) * 52)
 uint8_t learnableList(uint8_t *out, uint8_t max);
@@ -517,12 +519,16 @@ int main(int argc, char **argv) {
 
   uint8_t was = btlSquadAt;
   uint16_t swFoeHp0 = btlFoe.hp;
-  click(69 + 40, 286 + 22);             // slot 0 = the one already out: inert
+  void btlSwitchCellRect(int i, int *x, int *y, int *w, int *h);
+  int sx, sy, sw, sh;
+  btlSwitchCellRect(0, &sx, &sy, &sw, &sh);
+  click(sx + 40, sy + 22);              // slot 0 = the one already out: inert
   if (btlSquadAt != was) { printf("FAIL: switching to the active creature was allowed\n"); return 1; }
   printf("PASS: you cannot switch to the one already out\n");
 
   btlMenu = 2;
-  click(69 + 168 + 40, 286 + 22);       // slot 1
+  btlSwitchCellRect(1, &sx, &sy, &sw, &sh);
+  click(sx + 40, sy + 22);              // slot 1
   if (btlSquadAt == was) { printf("FAIL: the switch did not happen\n"); return 1; }
   printf("PASS: switching brings on another creature (slot %u -> %u)\n", was, btlSquadAt);
   bool costTurn = (btlYou.hp < btlYou.maxHp) || (btlFoe.hp == swFoeHp0);

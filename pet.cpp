@@ -4,6 +4,7 @@
 #include "moves.h"
 #include "noart.h"   // speciesHasArt(): the egg pool skips what cannot be drawn
 #include "audio.h"
+#include "i18n.h"   // greetFormat(): the greeting lines
 #include "nvsinfo.h"  // headroom numbers on a checkpoint failure -- see saveCoreSnapshot()
 
 // Where the creature's own cues go. Plain sfxPlay() by default (the tests link
@@ -310,17 +311,32 @@ static constexpr uint32_t PLAYER_MAGIC = 0x31594B54UL;   // "TKY1"
 // v2 appended the wallet + lifetime step count (the Poke Mart) after the
 // variable tail. v1 records still read -- the tail is simply shorter, which is
 // exactly "no money yet", the right default.
-static constexpr uint16_t PLAYER_VERSION = 2;
+// v3 (v13i) appended dexSeen and dexCaught after the wallet, each
+// `dexBytes` long -- the SAME dimension the header already carries for dexReg,
+// so a dex resize moves all four bitmaps by one rule. A v1/v2 record ends
+// before them: they stay zero and dexReconcile() rebuilds them from dexReg and
+// the party/box (pet.h).
+static constexpr uint16_t PLAYER_VERSION = 3;
 static constexpr size_t PLAYER_FIXED = 42;   // header + every scalar, before the arrays
-static constexpr size_t PLAYER_CAP = 512;
+// 512 until v13i: four dex bitmaps of 129 bytes no longer fit it. A build
+// from before reads a bigger record as absent and falls back to the legacy
+// keys, which are still written in full -- a downgrade keeps its save.
+static constexpr size_t PLAYER_CAP = 768;
 static constexpr size_t PLAYER_DEX_BYTES = (DEX_COUNT + 7) / 8;
 // DERIVED from the tables, never restated: CLAUDE.md § "sizeof(PartyMon) is
 // load-bearing in four places" is what a literal here costs. Failing this is
 // the signal to raise PLAYER_CAP, not to trim the record.
 static constexpr size_t PLAYER_MAX =
     PLAYER_FIXED + 2 * PLAYER_DEX_BYTES + 4 * (GYM_REGIONS - 1) +
-    2 * REGION_COUNT + 12 /* trainerName */ + 8 /* wallet + stepsTotal */ + CKPT_CRC;
+    2 * REGION_COUNT + 12 /* trainerName */ + 8 /* wallet + stepsTotal */ +
+    2 * PLAYER_DEX_BYTES /* v3: dexSeen + dexCaught */ + CKPT_CRC;
 static_assert(PLAYER_MAX <= PLAYER_CAP, "raise PLAYER_CAP for the player record");
+// The v3 tail is written and read with the header's ONE dex dimension, which
+// is only true while all four bitmaps are the same size.
+static_assert(sizeof(((Pet *)nullptr)->dexSeen) == PLAYER_DEX_BYTES &&
+              sizeof(((Pet *)nullptr)->dexCaught) == PLAYER_DEX_BYTES &&
+              sizeof(((Pet *)nullptr)->dexReg) == PLAYER_DEX_BYTES,
+              "the player record's dex bitmaps share one dimension");
 
 // A bounds-checked cursor over the variable tail of a blob. Overrunning sets
 // `bad` rather than running off the end of the buffer.
@@ -463,6 +479,9 @@ bool Pet::savePlayerSnapshot() {
   // append-only rule at the top of this section.
   cur.put(&wallet, sizeof(wallet));
   cur.put(&stepsTotal, sizeof(stepsTotal));
+  // v3 tail (v13i): seen and caught, each the header's dexBytes long.
+  cur.put(dexSeen, sizeof(dexSeen));
+  cur.put(dexCaught, sizeof(dexCaught));
   if (cur.bad) {   // PLAYER_MAX static_asserts this cannot happen; say so if it does
     Serial.println("save: player record does not fit PLAYER_CAP");
     return false;
@@ -509,6 +528,7 @@ bool Pet::loadPlayerSnapshot() {
   badgesHard = ckptRd16(buf + 22);
   streak = ckptRd16(buf + 24);
   bestStreak = ckptRd16(buf + 26);
+  if (bestStreak < streak) bestStreak = streak;   // v13d: a best below the current run is never true
   lastCareDay = ckptRd32(buf + 28);
   totalMedals = ckptRd16(buf + 32);
   lastMilestone = ckptRd16(buf + 34);
@@ -532,6 +552,14 @@ bool Pet::loadPlayerSnapshot() {
     wallet = ckptRd32(buf + need);
     if (wallet > WALLET_CAP) wallet = WALLET_CAP;   // in case a later build lowers the cap
     stepsTotal = ckptRd32(buf + need + 4);
+  }
+  // v3 tail: seen + caught, by the same prefix rule as dexReg. Optional: a v2
+  // record ends before it and both stay as begin() zeroed them, for
+  // dexReconcile() to rebuild.
+  if (body >= need + 8 + 2 * dexBytes) {
+    CkptCursor tail{ buf, need + 8, body };
+    tail.take(dexSeen, sizeof(dexSeen), dexBytes);
+    tail.take(dexCaught, sizeof(dexCaught), dexBytes);
   }
 
   // REGION_ALL is the LAST entry of the table and is stored RAW, so a save from
@@ -571,6 +599,8 @@ void Pet::begin() {
   memset(badgesHardX, 0, sizeof(badgesHardX));
   memset(dexReg, 0, sizeof(dexReg));
   memset(dexShinyReg, 0, sizeof(dexShinyReg));
+  memset(dexSeen, 0, sizeof(dexSeen));
+  memset(dexCaught, 0, sizeof(dexCaught));
   for (int i = 0; i < REGION_COUNT; i++) eggByRegion[i] = 0;
   if (!prefs.getBool("init", false)) {
     if (!prefs.putBool("init", true)) logKeyFailure("pet", "init");
@@ -678,6 +708,7 @@ static uint8_t dropTo(uint8_t v, uint8_t d, uint8_t fl) {
 
 void Pet::setClock(uint32_t nowEpoch) {
   lastSeenEpoch = nowEpoch;
+  clockUnset = false;   // somebody set it: its hour means something now
   if (nowEpoch) save();  // persiste ya: un corte de luz no pierde la referencia
 }
 
@@ -692,14 +723,21 @@ void Pet::syncClock(uint32_t nowEpoch) {
   }
   if (mins > 14UL * 24 * 60) mins = 14UL * 24 * 60;  // tope: 2 semanas
 
+  // Each minute is applied AT its own hour, so the bedtime rule sees the same
+  // clock it would have seen live: lastSeenEpoch walks with the loop (the end
+  // lines up with nowEpoch even when the 2-week cap cut the front off).
+  uint32_t awakeMins = 0;
   for (uint32_t i = 0; i < mins; i++) {
+    lastSeenEpoch = nowEpoch - (mins - 1 - i) * 60;
     ageMinutes++;
     if (isEgg()) {
       if (ageMinutes >= 3) hatch();  // eclosiona en tu ausencia
       continue;
     }
+    applyAutoSleep(true);   // switched off is the screen off: the same rule as live
     if (sleeping) {  // descanso: baja lento y con suelo, igual que en vivo
       energy = clamp100(energy + 6);
+      if (nightRest()) continue;   // the night (and the morning wait) cost nothing
       if (ageMinutes % 2 == 0) {
         fullness = dropTo(fullness, 1, 30);
         joy = dropTo(joy, 1, 35);
@@ -707,16 +745,17 @@ void Pet::syncClock(uint32_t nowEpoch) {
       if (ageMinutes % 3 == 0) hygiene = dropTo(hygiene, 1, 45);
       continue;
     }
+    awakeMins++;
     fullness = dropTo(fullness, 2, 15);
     energy = dropTo(energy, 1, 15);
     hygiene = dropTo(hygiene, 1, 15);
     joy = dropTo(joy, 1, 15);
   }
+  lastSeenEpoch = nowEpoch;
   if (!isEgg()) {
-    if (!sleeping) {  // durmiendo no ensucia
-      uint8_t p = poops + mins / 240;
-      poops = p > 3 ? 3 : p;
-    }
+    // only the minutes it was awake make a mess (durmiendo no ensucia)
+    uint8_t p = poops + awakeMins / 240;
+    poops = p > 3 ? 3 : p;
     // la evolucion NO se aplica offline: queda lista y la dispara el usuario
     // tocando al bicho cuando vuelve (para que vea la transformacion)
   }
@@ -735,6 +774,10 @@ void Pet::update(uint32_t nowMs) {
     lastTick += PET_TICK_MS;
     tick();
   }
+  // v13j: the night idle rule takes effect the moment the 10 minutes are up,
+  // not at the next minute's tick
+  if (!sleeping && !isEgg() && !starterPick && nightIdleMs >= NIGHT_IDLE_BED_MS && isNightHour())
+    applyAutoSleep(screenIsOff);
 }
 
 void Pet::tick() {
@@ -750,7 +793,7 @@ void Pet::tick() {
     return;
   }
 
-  applyAutoSleep();   // put down at 21:00 still goes to bed at 22:00
+  applyAutoSleep(screenIsOff);   // bedtime is checked every minute, screen on or off
 
 
   // el sueño es descanso: la energia se recupera y las necesidades bajan MUCHO
@@ -760,11 +803,14 @@ void Pet::tick() {
   if (sleeping) {
     energy = clamp100(energy + 6);
     if (weight > 0 && ageMinutes % 3 == 0) weight--;
-    if (ageMinutes % 2 == 0) {                 // ~4x mas lento que despierto
-      fullness = dropTo(fullness, 1, 30);
-      joy = dropTo(joy, 1, 35);
+    // the night window and the morning wait: needs do not drop at all
+    if (!nightRest()) {
+      if (ageMinutes % 2 == 0) {               // ~4x mas lento que despierto
+        fullness = dropTo(fullness, 1, 30);
+        joy = dropTo(joy, 1, 35);
+      }
+      if (ageMinutes % 3 == 0) hygiene = dropTo(hygiene, 1, 45);
     }
-    if (ageMinutes % 3 == 0) hygiene = dropTo(hygiene, 1, 45);
     defTick(true);  // descansar tambien es bienestar: cuenta para la DEF
     checkMedals();  // aun puede cruzar un nivel por edad mientras duerme
     if (++ticksSinceSave >= 5) pendingSave = true;
@@ -839,6 +885,7 @@ void Pet::reviveFrom(const PartyMon &m) {
   // its banked level expressed as an age, so level() needs no special case
   ageMinutes = (uint32_t)(m.level ? m.level - 1 : 0) * MINUTES_PER_LEVEL;
   lastLearnLevel = level();     // do not replay every gate it already passed
+  if (moveCount() == 0) relearnFromLevel();   // v13q: never revive knowing nothing
   learnQCount = 0;
   medals = m.medals;
   careMistakes = 0;
@@ -945,6 +992,10 @@ bool Pet::switchTo(const PartyMon &m) {
     evoDeclinedLv = 0;
     lastLearnLevel = level();   // do not replay every gate it already passed
   }
+  // v13q: a record that knows no move (a PARTY-command specimen, an old
+  // migrated blob) is handed its level's set here, not carried onto the live
+  // pet empty -- the path Bom's Mew took.
+  if (moveCount() == 0) relearnFromLevel();
   strncpy(nick, m.nick, sizeof(nick) - 1);
   nick[sizeof(nick) - 1] = 0;
   registerSpecies(speciesId);
@@ -1218,10 +1269,49 @@ void Pet::recordRivalResult(const uint8_t mac[6], const char *name, bool won) {
     logKeyFailure("pet", "rivals");
 }
 
+// RAISED, the top of the setter chain: raised -> caught -> seen. See dexSeen
+// in pet.h. Nothing else in the firmware sets a Pokedex bit.
 void Pet::registerSpecies(int16_t dex) {
   if (dex < 1 || dex > DEX_COUNT) return;
   dexReg[(dex - 1) >> 3] |= (1 << ((dex - 1) & 7));
   if (shiny) dexShinyReg[(dex - 1) >> 3] |= (1 << ((dex - 1) & 7));
+  markCaught(dex);
+}
+
+void Pet::markCaught(int16_t dex) {
+  if (dex < 1 || dex > DEX_COUNT) return;
+  uint8_t &b = dexCaught[(dex - 1) >> 3];
+  const uint8_t bit = (uint8_t)(1 << ((dex - 1) & 7));
+  if (!(b & bit)) { b |= bit; pendingSave = true; }
+  markSeen(dex);
+}
+
+void Pet::markSeen(int16_t dex) {
+  if (dex < 1 || dex > DEX_COUNT) return;
+  uint8_t &b = dexSeen[(dex - 1) >> 3];
+  const uint8_t bit = (uint8_t)(1 << ((dex - 1) & 7));
+  if (!(b & bit)) { b |= bit; pendingSave = true; }
+}
+
+// Bytewise, so it is the chain's implication applied to the whole table at
+// once. Only ORs: it can never take a bit away, and running it twice changes
+// nothing the first run did not.
+void Pet::dexReconcile() {
+  for (size_t i = 0; i < sizeof(dexReg); i++) {
+    dexCaught[i] |= dexReg[i];
+    dexSeen[i] |= dexCaught[i];
+  }
+}
+
+bool Pet::dexAbsorbOwned(const Party &p) {
+  uint8_t sn[sizeof(dexSeen)], cg[sizeof(dexCaught)];
+  memcpy(sn, dexSeen, sizeof sn); memcpy(cg, dexCaught, sizeof cg);
+  for (uint8_t i = 0; i < PARTY_SLOTS; i++) if (p.slots[i].dex) markCaught(p.slots[i].dex);
+  for (uint8_t i = 0; i < BOX_SLOTS; i++) if (p.box[i].dex) markCaught(p.box[i].dex);
+  // A creature waiting for a slot (a farewell or a catch with party AND box
+  // full) is yours too: it rides the pet checkpoint, not the party record.
+  if (endedKind != CER_NONE && endedMon.dex) markCaught(endedMon.dex);
+  return memcmp(sn, dexSeen, sizeof sn) || memcmp(cg, dexCaught, sizeof cg);
 }
 
 // la racha y el vinculo mejoran el sorteo del huevo (0..~14)
@@ -1378,8 +1468,52 @@ uint8_t moveUnlockLevel(int16_t dex, uint8_t idx) {
 void Pet::relearnFromLevel() {
   for (int i = 0; i < MOVE_SLOTS; i++) moves[i] = 0;
   if (isEgg()) return;
+  defaultMovesFor(speciesId, level(), moves);
+}
+
+// v13q: THE one answer for "the moves a creature of this species and level
+// starts with", for the live pet (relearnFromLevel), a console-made specimen
+// (PARTY <dex>) and the load-time repair of a creature that knows nothing.
+// Bom's Mew came from PARTY 151, which banked it with moves 00000000; a RAISE
+// then carried the empty set onto the live pet, and the old load repair only
+// looked at a pet whose lastLearnLevel was 0 -- a switched-in one never is.
+static bool outKnows(const uint8_t *moves, uint8_t mv) {
+  if (!mv) return false;
+  for (int i = 0; i < MOVE_SLOTS; i++) if (moves[i] == mv) return true;
+  return false;
+}
+static uint8_t outCount(const uint8_t *moves) {
+  uint8_t n = 0;
+  for (int i = 0; i < MOVE_SLOTS; i++) if (moves[i]) n++;
+  return n;
+}
+// v13s: the floor under defaultMovesFor(). Denis's PYUKUMUKU (Lv.3) learns
+// only SCREECH (a TM, gated to Lv.40) and RECOVER (Lv.37) in this table, so its
+// level set was EMPTY and the v13q load repair, which hands a creature that set,
+// left it knowing nothing on every boot. Every species now gets at least one
+// move: the attack it can learn first (lowest unlock level; among TMs, which
+// all unlock together, the weakest -- so an ABRA opens with PSYWAVE, not
+// DOUBLE-EDGE). A species with no attack at all in the data (PYUKUMUKU, DITTO,
+// METAPOD, COSMOG ...) gets TACKLE: a set of only RECOVER could never end a
+// battle. Only reached when the normal answer is empty.
+static void defaultMoveFallback(int16_t speciesId, uint8_t *moves) {
+  uint8_t n = learnCount(speciesId), pick = 0, pickAt = 255, pickPow = 255;
+  for (uint8_t i = 0; i < n; i++) {
+    uint8_t mv = learnMove(speciesId, i);
+    if (!mv || mv >= MOVE_COUNT) continue;
+    const MoveEntry &m = MOVE_TBL[mv];
+    if (m.cat == MC_STATUS || m.power == 0) continue;
+    uint8_t at = moveUnlockLevel(speciesId, i);
+    if (at < pickAt || (at == pickAt && m.power < pickPow)) { pick = mv; pickAt = at; pickPow = m.power; }
+  }
+  moves[0] = pick ? pick : (uint8_t)MV_TACKLE;
+}
+
+void defaultMovesFor(int16_t speciesId, uint8_t lvl, uint8_t *moves) {
+  for (int i = 0; i < MOVE_SLOTS; i++) moves[i] = 0;
+  if (speciesId < 1 || speciesId > DEX_COUNT) return;
   const DexEntry &d = DEX_TBL[speciesId];
-  uint8_t lvl = level(), n = learnCount(speciesId);
+  uint8_t n = learnCount(speciesId);
   int16_t score[MOVE_SLOTS] = { 0, 0, 0, 0 };
   // Two passes. Level-up moves (level >= 1) are what a creature grows into, so
   // they fill the set first; TMs (level 0, no gate) only top up the slots left
@@ -1392,7 +1526,7 @@ void Pet::relearnFromLevel() {
     if (at > lvl) continue;
     if (tmPass != (at == 0)) continue;
     uint8_t mv = learnMove(speciesId, i);
-    if (!mv || mv >= MOVE_COUNT || knowsMove(mv)) continue;
+    if (!mv || mv >= MOVE_COUNT || outKnows(moves, mv)) continue;
     const MoveEntry &m = MOVE_TBL[mv];
     // A TM carries no level requirement in the data, which is true of the games
     // but wrong here: with only one or two level-up moves early on, the spare
@@ -1423,7 +1557,7 @@ void Pet::relearnFromLevel() {
     score[slot] = sc;
     moves[slot] = mv;
   }
-  if (moveCount() >= MOVE_SLOTS) break;   // level-up moves already filled it
+  if (outCount(moves) >= MOVE_SLOTS) break;   // level-up moves already filled it
   }
   // Guarantee one same-type move. Machamp's only Fighting options are weak or
   // recoil-laden, so pure scoring left it with four generic attacks and nothing
@@ -1454,6 +1588,17 @@ void Pet::relearnFromLevel() {
     if (sc > bestSc) { bestSc = sc; best = mv; }
   }
   if (best) moves[MOVE_SLOTS - 1] = best;
+  if (!outCount(moves)) defaultMoveFallback(speciesId, moves);
+}
+
+bool repairEmptyMoves(PartyMon &m) {
+  if (m.empty()) return false;
+  for (int i = 0; i < MOVE_SLOTS; i++) if (m.moves[i]) return false;
+  uint8_t mv[MOVE_SLOTS];
+  defaultMovesFor(m.dex, (uint8_t)(m.level > MAX_LEVEL ? MAX_LEVEL : m.level), mv);
+  if (!outCount(mv)) return false;
+  for (int i = 0; i < MOVE_SLOTS; i++) m.moves[i] = mv[i];
+  return true;
 }
 
 // Queues every level-up move unlocked since the last check. A free slot is
@@ -1667,6 +1812,9 @@ void Pet::hatch() {
   learnQCount = 0;
   lastLearnLevel = 0;
   checkLearnGates();
+  // v13s: a species with no level-1 move (PYUKUMUKU, ABRA ...) used to hatch
+  // knowing nothing and stay that way; it gets the floor set now, not at boot.
+  if (moveCount() == 0) relearnFromLevel();
   checkMedals();     // por si nace ya en forma final (legendario)
   petSfx(SFX_HATCH);
   save();
@@ -1883,60 +2031,99 @@ void Pet::play() {
   save();
 }
 
-// The hour off the RTC, the same source the scene uses. With no clock at all
-// there is no night, so a board that has never been set never auto-sleeps.
+// The hour off the RTC, the same source the scene uses. With no clock, or one
+// that was only seeded at boot, there is no night: such a board never
+// auto-sleeps.
 bool Pet::isNightHour() const {
-  if (!lastSeenEpoch) return false;
+  if (!clockKnown()) return false;
   int h = (int)((lastSeenEpoch / 3600) % 24);
   // The window may or may not cross midnight, and it must keep working either
-  // way: with NIGHT_START 0 the old `h >= START || h < END` was true for every
-  // hour of the day, which put the creature to sleep the moment the screen went
-  // off at noon. sleep_test catches it, and did.
-  if (NIGHT_START < NIGHT_END) return h >= NIGHT_START && h < NIGHT_END;
-  return h >= NIGHT_START || h < NIGHT_END;
+  // way: with a start of 0 the old `h >= START || h < END` was true for every
+  // hour of the day. sleep_test catches it, and did.
+  if (BEDTIME_HOUR < WAKE_HOUR) return h >= BEDTIME_HOUR && h < WAKE_HOUR;
+  return h >= BEDTIME_HOUR || h < WAKE_HOUR;
 }
 
-// Auto-sleep needs the screen off AND the night hours, and is re-checked every
-// tick rather than only on the button, so a device put down at 21:00 nods off
-// at 22:00 and gets up at 06:00 without anyone touching it.
+bool Pet::nightRest() const {
+  if (isEgg() || !sleeping) return false;
+  return sleepAuto == SLEEP_WAIT || isNightHour();
+}
+
+void Pet::goToBed() {
+  sleeping = true;
+  sleepAuto = SLEEP_AUTO;
+  drowsyBeat = false;
+  pendingSave = true;
+}
+
+// The bedtime rule, re-checked every minute by tick() (live) and by
+// syncClock() (each offline minute, with the screen counted as off).
 //
-// Both halves earn their place. Screen-off alone paused the game whenever you
-// put the device down, and the creature is meant to get hungry during the day.
-// The hour alone sent it to bed while you were still playing with it.
-//
-// Only what this put to sleep is woken by it: a creature the player sent to bed
-// with the light button stays there until the player says otherwise.
-void Pet::applyAutoSleep() {
-  if (isEgg() || ceremony != CER_NONE) return;
-  bool night = isNightHour();
-  if (screenIsOff && night && !sleeping && sleepAuto != SLEEP_PLAYER) {
-    sleeping = true;
-    sleepAuto = SLEEP_AUTO;
-    pendingSave = true;
+//   night, awake, nobody woke it    -> bed: at once with the screen off, after
+//                                      one sleepy tick with it on, and never in
+//                                      the middle of an action (bedtimeHold)
+//   night, awake, a kid woke it     -> stays up while the screen is on; the
+//                                      screen going off is the kid leaving, so
+//                                      it goes back to bed (the awake drain has
+//                                      no floor: an awake night is the old hole)
+//   night, asleep (anyone's)        -> the night's sleep (SLEEP_AUTO)
+//   day, asleep since the night     -> SLEEP_WAIT: waits for the first look
+//   day, awake                      -> nothing. A screen off in the day does
+//                                      not sleep it; it is meant to get hungry.
+void Pet::applyAutoSleep(bool screenOff) {
+  if (isEgg() || ceremony != CER_NONE) { drowsyBeat = false; return; }
+  if (isNightHour()) {
+    if (sleeping) {
+      drowsyBeat = false;
+      if (sleepAuto != SLEEP_AUTO) { sleepAuto = SLEEP_AUTO; pendingSave = true; }
+      return;
+    }
+    // v13j: nobody has touched it for NIGHT_IDLE_BED_MS: whoever woke it has
+    // gone, screen on or not (USB power, DEVPOWER). Back to bed, so nightRest
+    // stops the drain. Only eating and evolving (a few seconds) finish first.
+    if (nightIdleMs >= NIGHT_IDLE_BED_MS && !eating() && !evolving()) { goToBed(); return; }
+    if (sleepAuto == SLEEP_PLAYER && !screenOff) return;   // up late, on purpose
+    if (screenOff) { goToBed(); return; }
+    if (bedtimeHold || eating() || evolving()) return;    // finish that first
+    if (drowsyBeat) goToBed();      // the beat has had its minute
+    else drowsyBeat = true;         // yawn: "Zz" over it, one tick
+    return;
   }
-  // NOTHING wakes it here, and that is the whole point. Waking at 06:00 would
-  // reopen the hole this exists to close: from the sleep floors, food is empty
-  // by 06:15 and every stat by 07:40, so anyone who sleeps past eight would
-  // find the creature ready to run away again. It sleeps until YOU are up,
-  // which is the screen coming back on.
-  if (!night && sleepAuto == SLEEP_PLAYER) sleepAuto = SLEEP_NONE;  // a new day
+  drowsyBeat = false;
+  if (sleeping && sleepAuto == SLEEP_AUTO) { sleepAuto = SLEEP_WAIT; pendingSave = true; }
+  if (!sleeping && sleepAuto == SLEEP_PLAYER) sleepAuto = SLEEP_NONE;   // a new day
+}
+
+bool Pet::lookedAt() {
+  if (isEgg() || ceremony != CER_NONE) return false;
+  // a look at 07:00:30 must not wait for the next tick to turn the night's
+  // sleep into the wait -- but a look is not a tick: it never starts a bedtime
+  if (sleeping && sleepAuto == SLEEP_AUTO && clockKnown() && !isNightHour())
+    sleepAuto = SLEEP_WAIT;
+  if (!waitingForMorning()) return false;
+  sleeping = false;
+  sleepAuto = SLEEP_NONE;
+  fullness = dropTo(fullness, MORNING_HUNGER, MORNING_FOOD_FLOOR);
+  goodMorning = true;
+  save();
+  return true;
 }
 
 void Pet::setScreenOff(bool off) {
   screenIsOff = off;
-  // Coming back to the device is what wakes it -- only if the device is what
-  // put it to sleep. A creature sent to bed with the light stays there.
-  if (!off && sleeping && sleepAuto == SLEEP_AUTO) {
-    sleeping = false;
-    sleepAuto = SLEEP_NONE;
-  }
-  applyAutoSleep();
+  // Opening the screen at night shows it asleep and does NOT wake it; in the
+  // morning the first look does (lookedAt). Turning it off at night sends a
+  // creature a kid woke back to bed.
+  if (off) applyAutoSleep(true);
+  else lookedAt();
   save();
 }
 
 void Pet::toggleLight() {
   if (ceremony != CER_NONE) return;
   if (isEgg()) return;
+  if (waitingForMorning()) { lookedAt(); return; }   // the light in the morning IS the look
+  drowsyBeat = false;
   sleeping = !sleeping;
   // The player's hand beats the clock until morning: waking it at 23:00 must
   // not be undone a minute later by the auto-sleep, and neither must putting
@@ -2005,7 +2192,9 @@ bool Pet::saveCoreSnapshot() {
   // The pending handover rides along, so the new egg and the creature it
   // replaced commit in the same write.
   buf[PET_TAIL_KIND] = endedKind;
-  buf[PET_TAIL_RSVD] = 0;
+  // v13h: the reserved byte carries flags. bit 0 = the RTC was only seeded.
+  // A v2 writer always put 0 here, which reads as "the clock is real".
+  buf[PET_TAIL_RSVD] = clockUnset ? 1 : 0;
   ckptWr16(buf + PET_TAIL_MONLEN, (uint16_t)sizeof(PartyMon));
   memcpy(buf + PET_TAIL_MON, &endedMon, sizeof(PartyMon));
 
@@ -2037,6 +2226,7 @@ bool Pet::loadCoreSnapshot() {
   const size_t body = n - CKPT_CRC;
   endedKind = CER_NONE;
   endedMon = PartyMon();
+  clockUnset = body > PET_TAIL_RSVD && (buf[PET_TAIL_RSVD] & 1);
   if (body >= PET_TAIL_MON) {
     size_t monLen = ckptRd16(buf + PET_TAIL_MONLEN);
     if (monLen && PET_TAIL_MON + monLen <= body) {
@@ -2166,6 +2356,8 @@ bool Pet::save() {
   SAVE_KEY(prefs.putUChar("lend", lastEnd), "lend");
   if (lastSeenEpoch) SAVE_KEY(prefs.putUInt("seen", lastSeenEpoch), "seen");
   SAVE_KEY(prefs.putBytes("dexreg", dexReg, sizeof(dexReg)), "dexreg");
+  SAVE_KEY(prefs.putBytes("dexsn", dexSeen, sizeof(dexSeen)), "dexsn");
+  SAVE_KEY(prefs.putBytes("dexcg", dexCaught, sizeof(dexCaught)), "dexcg");
   SAVE_KEY(prefs.putUShort("strk", streak), "strk");
   SAVE_KEY(prefs.putUShort("bstrk", bestStreak), "bstrk");
   SAVE_KEY(prefs.putUInt("cday", lastCareDay), "cday");
@@ -2238,8 +2430,11 @@ void Pet::load() {
   sleeping = prefs.getBool("sleep", false);
   lastEnd = prefs.getUChar("lend", CER_NONE);
   loadBlob(prefs, "dexreg", dexReg, sizeof(dexReg));
+  loadBlob(prefs, "dexsn", dexSeen, sizeof(dexSeen));
+  loadBlob(prefs, "dexcg", dexCaught, sizeof(dexCaught));
   streak = prefs.getUShort("strk", 0);
   bestStreak = prefs.getUShort("bstrk", 0);
+  if (bestStreak < streak) bestStreak = streak;   // see loadPlayerSnapshot
   lastCareDay = prefs.getUInt("cday", 0);
   bond = prefs.getUChar("bond", 0);
   medals = prefs.getUShort("medal", 0);
@@ -2320,14 +2515,79 @@ void Pet::load() {
     // checkpoints existed. The next save creates them.
     Serial.println("save: no pet checkpoint yet, migrating from legacy keys");
   }
-  if (!isEgg() && moveCount() == 0 && lastLearnLevel == 0) {
+  if (!isEgg() && moveCount() == 0) {
     // save from before moves existed: hand it the set it should already have
-    // rather than a queue of every gate it ever passed
+    // rather than a queue of every gate it ever passed. v13q: ANY creature that
+    // knows nothing, not only one with lastLearnLevel 0 -- Bom's Mew (Lv.61,
+    // mvlv 61, mvs 00000000) came in from a PARTY-command record through a
+    // RAISE, and this used to skip it. Only the moves (and a lastLearnLevel
+    // still at 0) change; a species with nothing to learn at its level stays
+    // empty and costs no write, so this is idempotent.
     relearnFromLevel();
-    lastLearnLevel = level();
+    if (lastLearnLevel < level()) lastLearnLevel = level();
+    if (moveCount()) pendingSave = true;
   }
   learnQCount = 0;      // rebuilt from lastLearnLevel by the next tick
   checkLearnGates();
   // siembra: la mascota actual cuenta como criada (guardados antiguos)
   if (speciesId >= 1) registerSpecies(speciesId);
+  // v13i: caught |= raised, seen |= caught -- what a save from before the
+  // three levels needs, and a no-op on one that already has them.
+  dexReconcile();
+}
+
+// ---------------------------------------------------------------------------
+// v13h: the wake greeting. See pet.h.
+uint8_t greetBand(const Pet &p) {
+  if (!p.clockKnown()) return GR_NONE;
+  int h = (int)((p.lastSeenEpoch / 3600) % 24);
+  if (h >= 5 && h < 12) return GR_MORNING;
+  if (h >= 12 && h < 18) return GR_AFTERNOON;
+  return GR_EVENING;
+}
+
+uint8_t greetPick(const Pet &p, uint32_t awayMs, GreetMemo &m, uint32_t rnd) {
+  // Context wins over the random pool, in this order.
+  uint8_t ctx[4];
+  uint8_t n = 0;
+  if (p.fullness < GREET_HUNGRY_BELOW) ctx[n++] = GR_HUNGRY;
+  if (p.poops || p.hygiene < 25) ctx[n++] = GR_MESSY;
+  if (awayMs >= GREET_MISSED_MS) ctx[n++] = GR_MISSED;
+  uint8_t band = greetBand(p);
+  if (band != GR_NONE && band != m.band) ctx[n++] = band;   // once per part of the day
+  for (uint8_t i = 0; i < n; i++) {
+    if (ctx[i] == m.last) continue;
+    m.last = ctx[i];
+    if (ctx[i] == band) m.band = band;
+    return ctx[i];
+  }
+  if (rnd % 100 < GREET_BEST_PCT && m.last != GR_BEST) return m.last = GR_BEST;
+  uint8_t pool[5];
+  uint8_t k = 0;
+  const uint8_t base[] = { GR_HI, GR_BACK, GR_YAY, GR_AGAIN };
+  for (uint8_t b : base) if (b != m.last) pool[k++] = b;
+  if (p.fullness >= 60 && p.joy >= 60 && m.last != GR_PLAY) pool[k++] = GR_PLAY;
+  return m.last = pool[(rnd / 100) % k];
+}
+
+bool greetNamed(const Pet &p) {
+  return p.trainerName[0] && strcmp(p.trainerName, "TRAINER") != 0;
+}
+
+void greetFormat(char *out, size_t n, uint8_t line, const Pet &p, uint8_t form) {
+  static const StrId NAMED[GR_COUNT] = {
+    S_GR_MORNING, S_GR_AFTERNOON, S_GR_EVENING, S_GR_MISSED, S_GR_HUNGRY, S_GR_MESSY,
+    S_GR_PLAY, S_GR_HI, S_GR_BACK, S_GR_YAY, S_GR_AGAIN, S_GR_BEST };
+  static const StrId PLAIN[GR_COUNT] = {
+    S_GOOD_MORNING, S_GRN_AFTERNOON, S_GRN_EVENING, S_GRN_MISSED, S_GRN_HUNGRY, S_GRN_MESSY,
+    S_GRN_PLAY, S_GRN_HI, S_GRN_BACK, S_GRN_YAY, S_GRN_AGAIN, S_GRN_BEST };
+  // v13n: the shorter named lines, for the lines whose named form takes two
+  // lines with a child's name (the best friend in every language; DE messy)
+  static const StrId ONE[GR_COUNT] = {
+    S_GR_MORNING, S_GR_AFTERNOON, S_GR_EVENING, S_GR_MISSED, S_GR_HUNGRY, S_GR1_MESSY,
+    S_GR_PLAY, S_GR_HI, S_GR_BACK, S_GR_YAY, S_GR_AGAIN, S_GR1_BEST };
+  if (line >= GR_COUNT) line = GR_HI;
+  if (greetNamed(p) && form == GF_ONE) snprintf(out, n, T(ONE[line]), p.trainerName);
+  else if (greetNamed(p) && form != GF_PLAIN) snprintf(out, n, T(NAMED[line]), p.trainerName);
+  else snprintf(out, n, "%s", T(PLAIN[line]));
 }

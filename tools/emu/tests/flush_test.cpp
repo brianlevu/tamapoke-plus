@@ -76,7 +76,7 @@ int main(){
   clearAll(); partyOpen=true;    check("party");
   clearAll(); bagOpen=true;      check("bag");
   clearAll(); clockOpen=true;    check("clock");
-  for (uint8_t p=0;p<4;p++){ clearAll(); cardOpen=true; cardPage=p;
+  for (uint8_t p=0;p<3;p++){ clearAll(); cardOpen=true; cardPage=p;   // v13e: CARD_PAGES 3
     char n[16]; snprintf(n,sizeof(n),"card%u",p); check(n); }
   clearAll(); startBattle(9,50); check("battle");
   // The detail sheets and the release confirm drawn over them. A creature has to

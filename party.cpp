@@ -1,4 +1,5 @@
 #include "party.h"
+#include "pet.h"   // repairEmptyMoves(): one answer for a creature that knows nothing
 #include <stdlib.h>
 #include <string.h>
 #include "dex.h"
@@ -89,6 +90,15 @@ void Party::begin() {
     if (s.dex < 1 || s.dex > DEX_COUNT) s.dex = 0;
     s.nick[sizeof(s.nick) - 1] = 0;
   }
+  // v13q: a stored creature that knows no move (a PARTY-command specimen from
+  // before this build, or a length-migrated blob, whose moves[] start zeroed)
+  // gets its level's set, once: only that record's four moves bytes change,
+  // and the blob is rewritten only when one did.
+  bool fixedParty = false, fixedBox = false;
+  for (auto &s : slots) if (repairEmptyMoves(s)) fixedParty = true;
+  for (auto &s : box) if (repairEmptyMoves(s)) fixedBox = true;
+  if (fixedParty) save();
+  if (fixedBox) boxSave();
 }
 
 void Party::save() {

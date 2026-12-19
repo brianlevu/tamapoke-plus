@@ -28,7 +28,9 @@ String FakeSerial::readStringUntil(char){
   return String(gIn[gAt++].c_str());
 }
 static bool gRestarted = false;
-void FakeESP::restart(){ gRestarted = true; }   // not exit(): the test continues
+// Like the board: esp_restart() runs the shutdown handlers first (the sketch's
+// flushBeforePowerLoss). Not exit(): the test continues.
+void FakeESP::restart(){ emuRunShutdownHandlers(); gRestarted = true; }
 
 void setup(); void render(); void handleSerial();
 extern Pet pet;
@@ -119,6 +121,7 @@ int main(){
       "each import chunk acknowledges browser flow control");
   ck(res.find("IMPORT OK") != std::string::npos, "pasting the block back is accepted");
   ck(gRestarted, "and it reboots, as a restore has to");
+  { extern bool saveInhibited; saveInhibited = false; }   // the "reboot" is over
 
   Pet p2; Party q2;
   p2.begin(); q2.begin();

@@ -14,6 +14,18 @@ Rainbow, Soul, Marsh, Volcano, Earth -- Brock through Giovanni.
 
 Source art: Stephen Griffiths 2011, CC BY 3.0, traced from Bulbapedia.
 The attribution in CREDITS.md must ship with anything built from this.
+
+Style (v13k, NAVSYS 7b A, Brian 2026-12-15 "real badges, stronger"): every
+badge goes through vivid() after the downscale -- cropped to its drawn box and
+fitted to 30 px of the 32, its colours snapped back to its own palette (no new
+mid-tones), saturation x1.35 (greys stay grey), midtones darkened (v ** 1.25),
+stray specks dropped, and a 1 px ink outline like the creature sprites. The
+faded look came from soft edges and a part-filled box, not from the art.
+
+    python3 tools/gen_badges.py --restyle OLD_badges.h
+        re-runs only the style over an UNSTYLED badges.h (the pre-v13k file,
+        e.g. `git show ba648a7:badges.h`), with no network and no rsvg. It
+        refuses a header that is already styled, so the style never stacks.
 """
 import os
 import struct
@@ -185,7 +197,111 @@ def downscale(rows, ch, x0, x1, y0, y1, size):
     return out
 
 
-def quantise(px, maxc=15):
+STYLE_TAG = '// style: v13k vivid (NAVSYS 7b A)'
+INK = (0x1C, 0x18, 0x20)      # UI_INK, the sprites' outline colour
+FIT = 30                      # the drawn box's long side inside the 32 px cell
+SPECK = 8                     # a blob smaller than this is downscale debris
+
+
+def vivid(px):
+    """px: SIZE x SIZE rows of (r, g, b) or None -> the same, restyled."""
+    import colorsys
+    from PIL import Image
+    pts = [(x, y) for y in range(SIZE) for x in range(SIZE) if px[y][x] is not None]
+    if not pts:
+        return px
+    x0 = min(p[0] for p in pts); x1 = max(p[0] for p in pts)
+    y0 = min(p[1] for p in pts); y1 = max(p[1] for p in pts)
+    pal = sorted({px[y][x] for x, y in pts})
+    src = Image.new('RGBA', (x1 - x0 + 1, y1 - y0 + 1), (0, 0, 0, 0))
+    for x, y in pts:
+        src.putpixel((x - x0, y - y0), px[y][x] + (255,))
+    k = FIT / float(max(src.size))
+    big = src.resize((max(1, round(src.width * k)), max(1, round(src.height * k))), Image.LANCZOS)
+    bw, bh = big.size
+    out = [[None] * bw for _ in range(bh)]
+    for y in range(bh):
+        for x in range(bw):
+            r, g, b, a = big.getpixel((x, y))
+            if a < 128:
+                continue
+            c = min(pal, key=lambda q: (q[0] - r) ** 2 + (q[1] - g) ** 2 + (q[2] - b) ** 2)
+            h, s_, v = colorsys.rgb_to_hsv(c[0] / 255.0, c[1] / 255.0, c[2] / 255.0)
+            if s_ > 0.08:
+                s_ = min(1.0, s_ * 1.35)       # grey stays grey (BOULDER)
+            v = v ** 1.25                       # darker midtones, the lights kept
+            rr, gg, bb = colorsys.hsv_to_rgb(h, s_, v)
+            out[y][x] = (int(round(rr * 255)), int(round(gg * 255)), int(round(bb * 255)))
+    # specks the downscale leaves (MARSH's dash) go: any 8-connected blob under
+    # SPECK px. Not "the largest blob only" -- some badges are two shapes
+    # (JOHTO 6 is two stones), and the art is the real badge.
+    lab = [[0] * bw for _ in range(bh)]; sizes = []
+    for sy in range(bh):
+        for sx in range(bw):
+            if out[sy][sx] is None or lab[sy][sx]:
+                continue
+            n = len(sizes) + 1; st = [(sx, sy)]; lab[sy][sx] = n; cnt = 0
+            while st:
+                x, y = st.pop(); cnt += 1
+                for dy in (-1, 0, 1):
+                    for dx in (-1, 0, 1):
+                        xx, yy = x + dx, y + dy
+                        if 0 <= xx < bw and 0 <= yy < bh and out[yy][xx] is not None and not lab[yy][xx]:
+                            lab[yy][xx] = n; st.append((xx, yy))
+            sizes.append(cnt)
+    for y in range(bh):
+        for x in range(bw):
+            if lab[y][x] and sizes[lab[y][x] - 1] < SPECK:
+                out[y][x] = None
+    res = [[None] * SIZE for _ in range(SIZE)]
+    ox, oy = (SIZE - bw) // 2, (SIZE - bh) // 2
+    for y in range(bh):
+        for x in range(bw):
+            res[oy + y][ox + x] = out[y][x]
+    # a 1 px ink ring round the shape (4-connected), inside the 32 px cell
+    ring = []
+    for y in range(SIZE):
+        for x in range(SIZE):
+            if res[y][x] is not None:
+                continue
+            if any(0 <= x + dx < SIZE and 0 <= y + dy < SIZE and res[y + dy][x + dx] is not None
+                   for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1))):
+                ring.append((x, y))
+    for x, y in ring:
+        res[y][x] = INK
+    return res
+
+
+def parse_header(path):
+    """An existing badges.h -> {(REGION, i): SIZE x SIZE rows of (r, g, b) or None}."""
+    import re
+    src = open(path).read()
+    if STYLE_TAG in src:
+        raise SystemExit('%s is already styled: restyle the UNSTYLED header '
+                         '(git show ba648a7:badges.h)' % path)
+    pals = dict((m.group(1), [int(v, 16) for v in m.group(2).split(',') if v.strip()])
+                for m in re.finditer(r'BADGE_(\w+?)_PAL\[\d+\] = \{([^}]*)\}', src))
+    idxs = dict((m.group(1), [int(v) for v in m.group(2).split(',') if v.strip()])
+                for m in re.finditer(r'BADGE_(\w+?)_IDX\[\d+\] = \{([^}]*)\}', src))
+    regions = re.findall(r'\{ BADGE_(\w+?)_0_PAL', src.split('BADGES_ART')[1])
+    art = {}
+    for sym, pal in pals.items():
+        reg, i = sym.rsplit('_', 1)
+        idx = idxs[sym]; rows = []
+        for y in range(SIZE):
+            row = []
+            for x in range(SIZE):
+                v = idx[y * SIZE + x]
+                if v == 0xFF:
+                    row.append(None); continue
+                c = pal[v]; r, g, b = (c >> 11) & 31, (c >> 5) & 63, c & 31
+                row.append(((r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2)))
+            rows.append(row)
+        art[(reg, int(i))] = rows
+    return regions, art
+
+
+def quantise(px, maxc=16):
     """Down to maxc colours in RGB565, most frequent kept, the rest snapped to
     the nearest survivor. Badge art is flat enough that this is invisible."""
     freq = {}
@@ -300,30 +416,21 @@ def source_for(region):
     return dst
 
 
-def main():
-    only = sys.argv[1] if len(sys.argv) > 1 else None
-    regions = REGIONS if not only else [os.path.basename(only).split('.')[0]]
-
+def emit(regions, art_of):
+    """regions: region names in TRAINER_SETS order; art_of(region, i) -> styled px."""
     out = ['// GENERADO por tools/gen_badges.py - no editar',
            '//',
            '// Gym badges for every region. Source art: SteGriff/pokemon-badges,',
            '// Stephen Griffiths 2011, CC BY 3.0, traced from Bulbapedia. See',
            '// CREDITS.md -- the attribution has to ship with anything built',
            '// from this.',
+           STYLE_TAG,
            '#pragma once', '#include <stdint.h>', '',
            '#define BADGE_PX %d' % SIZE,
            '#define BADGE_REGIONS %d' % len(regions), '']
-    tmp = []
     for ri, region in enumerate(regions):
-        svg = only if only else source_for(region)
-        png = os.path.join(HERE, '_badge_render.png')
-        w, h, ch, rows, boxes = render(svg, png)
-        print('%s: sheet %dx%d, %d badges found' % (region, w, h, len(boxes)))
-        if len(boxes) < 8:
-            raise SystemExit('%s: only %d badges isolated, expected 8' % (region, len(boxes)))
-        for i, (x0, x1, y0, y1) in enumerate(boxes[:8]):
-            px = downscale(rows, ch, x0, x1, y0, y1, SIZE)
-            pal, idx = quantise(px)
+        for i in range(8):
+            pal, idx = quantise(art_of(region, i))
             sym = '%s_%d' % (region.upper(), i)
             out.append('// %s %s' % (region, NAMES[i] if ri == 0 else i + 1))
             out.append('static const uint16_t BADGE_%s_PAL[%d] = { %s };'
@@ -332,20 +439,40 @@ def main():
             for r in range(0, len(idx), 32):
                 out.append('  ' + ','.join(str(v) for v in idx[r:r + 32]) + ',')
             out.append('};')
-        tmp.append(region)
-        if os.path.exists(png):
-            os.remove(png)
     out.append('')
     out.append('struct BadgeArt { const uint16_t *pal; const uint8_t *idx; };')
     out.append('static const BadgeArt BADGES_ART[BADGE_REGIONS][8] = {')
-    for region in tmp:
+    for region in regions:
         out.append('  { ' + ' '.join('{ BADGE_%s_%d_PAL, BADGE_%s_%d_IDX },'
                                      % (region.upper(), i, region.upper(), i)
                                      for i in range(8)) + ' },')
     out.append('};')
     open(OUT, 'w').write('\n'.join(out) + '\n')
-    print('wrote %s (%d regions x 8 at %dx%d)'
-          % (os.path.normpath(OUT), len(tmp), SIZE, SIZE))
+    print('wrote %s (%d regions x 8 at %dx%d, %s)'
+          % (os.path.normpath(OUT), len(regions), SIZE, SIZE, STYLE_TAG[3:]))
+
+
+def main():
+    if len(sys.argv) > 2 and sys.argv[1] == '--restyle':
+        regions, art = parse_header(sys.argv[2])
+        regions = [r.capitalize() for r in regions]
+        emit(regions, lambda region, i: vivid(art[(region.upper(), i)]))
+        return
+    only = sys.argv[1] if len(sys.argv) > 1 else None
+    regions = REGIONS if not only else [os.path.basename(only).split('.')[0]]
+    art = {}
+    for region in regions:
+        svg = only if only else source_for(region)
+        png = os.path.join(HERE, '_badge_render.png')
+        w, h, ch, rows, boxes = render(svg, png)
+        print('%s: sheet %dx%d, %d badges found' % (region, w, h, len(boxes)))
+        if len(boxes) < 8:
+            raise SystemExit('%s: only %d badges isolated, expected 8' % (region, len(boxes)))
+        for i, (x0, x1, y0, y1) in enumerate(boxes[:8]):
+            art[(region, i)] = vivid(downscale(rows, ch, x0, x1, y0, y1, SIZE))
+        if os.path.exists(png):
+            os.remove(png)
+    emit(regions, lambda region, i: art[(region, i)])
 
 
 if __name__ == '__main__':

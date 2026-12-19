@@ -49,13 +49,23 @@ static inline const char *typeName(uint8_t t) {
 // These are the standard series type colours converted to RGB565. They are
 // hand-written rather than generated because they are not derived from anything:
 // DexEntry.accent is per SPECIES and says nothing about a move.
+// v13p: GHOST, POISON and FLYING moved apart (the picker read them as one
+// purple): GHOST (78,62,138), POISON (250,102,206), FLYING (234,190,254).
+// CIEDE2000 after RGB565: GHOST/POISON 40.3, WATER/FLYING 27.0.
+// v13p2 (proxy fix B): that hot pink POISON sat 13.2 from PSYCHIC and the pale
+// FLYING 13.7 from STEEL -- two new near-twins. POISON is a vivid purple again,
+// (213,4,189): the proxy's (200,70,200) carries white chip text at only 4.2:1,
+// so it is a little deeper. FLYING is a mid lavender (189,170,246), and STEEL
+// one step darker (180,178,189) so FLYING/STEEL clears v13o's 17.2. No pair of
+// the 18 is below min(v13o, 20) CIEDE2000; GHOST/POISON 25.9, POISON/PSYCHIC
+// 21.0, WATER/FLYING 16.9, FLYING/STEEL 17.5 (v13p2_test section B).
 static const uint16_t TYPE_COL[TYPE_COUNT] = {
   0xAD4F, 0xF406, 0x6C9E,     // NORMAL, FIRE, WATER
   0xFE86, 0x7E4A, 0x9EDB,     // ELECTRIC, GRASS, ICE
-  0xC185, 0xA214, 0xE60D,     // FIGHTING, POISON, GROUND
-  0xAC9E, 0xFAD1, 0xADC4,     // FLYING, PSYCHIC, BUG
-  0xBD07, 0x72D3, 0x71DF,     // ROCK, GHOST, DRAGON
-  0x72C9, 0xBDDA, 0xECD5,     // DARK, STEEL, FAIRY
+  0xC185, 0xD037, 0xE60D,     // FIGHTING, POISON, GROUND
+  0xBD5E, 0xFAD1, 0xADC4,     // FLYING, PSYCHIC, BUG
+  0xBD07, 0x49F1, 0x71DF,     // ROCK, GHOST, DRAGON
+  0x72C9, 0xB597, 0xECD5,     // DARK, STEEL, FAIRY
 };
 
 // Whether a type's colour is light enough to need dark text on it. Precomputed

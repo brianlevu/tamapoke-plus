@@ -1,16 +1,17 @@
-// The USB link watchdog (v12f). Board B's serial died for good four times on
-// 2026-12-14 while the game ran on, and only a PMU power cycle -- a disconnect
-// -- brought it back. The watchdog fakes that disconnect from firmware (D+
-// pull-up off for 200 ms) when the link looks dead.
+// The USB link monitor and its death record (v12g). On 2026-12-14 the USB
+// serial died for good on both boards while the game ran on; only a PMU power
+// cycle brought it back, and RTC memory does not survive that. So when SOF
+// stops for 3 s on USB power, the sketch writes a record to NVS -- in its own
+// namespace, "usbdeath" -- and a second one 60 s later saying whether loop()
+// was still running. v12f's auto-heal (pull-up off) is gone: it made it worse.
 //
-// Part 1 drives the decision logic (usblink.cpp) with explicit times and
-// samples. Part 2 runs the real sketch: the console command, the wake path, the
-// HEALTH line and the battery gate, through loop() and the emulator's stand-in
-// for the controller (host_impl.cpp).
+// Part 1 drives the pure logic (usblink.cpp) with explicit times and samples.
+// Part 2 runs the real sketch through loop() on a frozen, stepped clock, and
+// checks the records in the emulator's namespace-aware NVS.
 //
-// What must never happen, and is pinned here: a heal on battery (drain), a heal
-// while a host is using the port (it would cut the session), a console WAKE
-// healing, or an endless re-plug loop on a wall charger or a sleeping Mac.
+// What must never happen, and is pinned here: a record on battery or on a
+// charger that never sent SOF, more than one death record a boot, a record
+// written when NVS is low, and any write that touches the save's namespace.
 #include "Arduino.h"
 #include "Arduino_GFX_Library.h"
 #include "Preferences.h"
@@ -21,6 +22,7 @@
 #include <cstdio>
 #include <string>
 #include <vector>
+#include <map>
 #include <unistd.h>
 #include <cstring>
 #include <cstdlib>
@@ -38,24 +40,26 @@ void FakeESP::restart(){}
 
 void setup(); void render(); void handleSerial(); void loop();
 void screenPower(bool off);
+void usbLinkSetup();
+void emuFreezeClock(bool on); void emuClockStep(uint32_t ms);
 extern bool screenOff;
 extern UsbLink gUsbLink;
-extern bool g_emuUsb, g_emuUsbFrozen, g_emuUsbTok;
+extern bool g_emuUsb, g_emuUsbFrozen, g_emuUsbTok, g_emuNvsLow;
 extern uint8_t g_emuUsbWr, g_emuUsbRd;
-extern int g_emuUsbPullOff, g_emuUsbPullOffFull, g_emuUsbPullOn;
+int nvsNamespaceKeys();
 
 static int bad=0;
 static void ck(bool ok,const char*w){printf("%s  %s\n",ok?"PASS":"FAIL",w); if(!ok)bad++;}
 
-static std::string runConsole(const std::vector<std::string> &lines){
-  gIn = lines; gAt = 0;
+// Captures stdout around fn().
+template <typename F> static std::string capture(F fn){
   char path[] = "usblink_test_outXXXXXX";
   int fd = mkstemp(path);
   if (fd < 0) return "";
   fflush(stdout);
   int saved = dup(fileno(stdout));
   dup2(fd, fileno(stdout));
-  while (gAt < gIn.size()) handleSerial();
+  fn();
   fflush(stdout);
   dup2(saved, fileno(stdout));
   close(saved);
@@ -67,32 +71,33 @@ static std::string runConsole(const std::vector<std::string> &lines){
   remove(path);
   return out;
 }
-
+static std::string runConsole(const std::vector<std::string> &lines){
+  gIn = lines; gAt = 0;
+  return capture([]{ while (gAt < gIn.size()) handleSerial(); });
+}
+// One console line through loop() itself, so the sampling order is what runs.
+static std::string runLoopLine(const std::string &line){
+  gIn = {line}; gAt = 0;
+  return capture([]{ loop(); });
+}
 // ---------------------------------------------------------------- part 1
-// A host-side scene: the frame number, the token latch, the FIFO, USB power.
 struct Scene {
-  bool vbus = true, sof = true, tok = true;
+  bool vbus = true, sof = true, tok = true, plug = true;
   uint8_t wr = 0, rd = 0;
   uint16_t frame = 0;
   UsbLinkSample next() {
     if (sof) frame = (uint16_t)((frame + 1) & 0x7FF);
-    UsbLinkSample s; s.vbus = vbus; s.frame = frame; s.inToken = tok; s.ep1Wr = wr; s.ep1Rd = rd;
+    UsbLinkSample s; s.vbus = vbus; s.plug = plug; s.frame = frame; s.inToken = tok; s.ep1Wr = wr; s.ep1Rd = rd;
     return s;
   }
 };
-// Runs the logic from t0 to t1 in `step` ms samples. Counts each action kind
-// and records the time of the first light/full pull-off.
-struct Run { int off = 0, full = 0, on = 0; uint32_t firstOff = 0, lastOff = 0; uint8_t lastWhy = 255; };
+struct Run { int death = 0, alive = 0; uint32_t firstDeath = 0, firstAlive = 0; };
 static Run drive(UsbLink &u, Scene &sc, uint32_t t0, uint32_t t1, uint32_t step = 20) {
   Run r;
   for (uint32_t t = t0; t <= t1; t += step) {
     uint8_t a = usbLinkTick(u, sc.next(), t);
-    if (a == USBLINK_PULL_OFF || a == USBLINK_PULL_OFF_FULL) {
-      if (a == USBLINK_PULL_OFF) r.off++; else r.full++;
-      if (!r.firstOff) r.firstOff = t;
-      r.lastOff = t; r.lastWhy = u.lastWhy;
-    }
-    if (a == USBLINK_PULL_ON) r.on++;
+    if (a == USBLINK_REC_DEATH) { if (!r.death) r.firstDeath = t; r.death++; }
+    if (a == USBLINK_REC_ALIVE) { if (!r.alive) r.firstAlive = t; r.alive++; }
   }
   return r;
 }
@@ -101,217 +106,219 @@ static void partLogic() {
   UsbLink u; Scene sc;
 
   // ---- a healthy host: nothing, ever
-  usbLinkInit(u, 1000);
+  usbLinkInit(u);
   Run r = drive(u, sc, 1000, 1000 + 3600000, 20);
-  ck(r.off + r.full == 0, "healthy host (SOF + polling), an hour: no heal");
+  ck(r.death + r.alive == 0 && u.deaths == 0, "healthy host (SOF every sample), an hour: no record");
 
-  // ---- battery: SOF dead, no tokens, a FIFO stuck -- and still nothing
-  usbLinkInit(u, 1000); sc = Scene(); sc.vbus = false; sc.sof = false; sc.tok = false;
-  r = drive(u, sc, 1000, 1000 + 3600000, 20);
-  usbLinkOnWake(u, false, 1000 + 3600001);
-  r.off += drive(u, sc, 1000 + 3600020, 1000 + 3600100, 20).off;
-  ck(r.off + r.full == 0, "on battery: no SOF for an hour, a wake -- never a heal (no drain)");
+  // ---- the first sample starts the clocks (v12f read sof=1677ms after a boot)
+  usbLinkInit(u); sc = Scene(); sc.sof = false; sc.tok = false;   // no IN token either
+  usbLinkTick(u, sc.next(), 5000);
+  ck(u.lastSofMs == 5000 && u.lastTokMs == 5000 && u.lastRxMs == 5000,
+     "the first tick stamps sof/tok/rx at ITS time, not at setup()'s");
 
-  // ---- no SOF on USB power: 3 s, then 30 s, then 5 min, then stop
-  usbLinkInit(u, 0); sc = Scene();
-  drive(u, sc, 0, 1000, 20);                       // a live host first
-  sc.sof = false; sc.tok = false;                  // then it goes silent at ~1000
-  r = drive(u, sc, 1020, 1020 + 2960, 20);
-  ck(r.off + r.full == 0, "no SOF for under 3 s: nothing yet");
+  // ---- battery: SOF dead for an hour
+  usbLinkInit(u); sc = Scene(); drive(u, sc, 0, 1000);
+  sc.vbus = false; sc.sof = false; sc.tok = false;
+  r = drive(u, sc, 1020, 1000 + 3600000, 20);
+  ck(r.death == 0 && u.deaths == 0, "on battery: no SOF for an hour -- no record");
+
+  // ---- a wall charger: USB power, but SOF never moved this boot
+  usbLinkInit(u); sc = Scene(); sc.sof = false; sc.tok = false;
+  r = drive(u, sc, 0, 3600000, 20);
+  ck(r.death == 0 && !u.sofSeen, "on a charger that never sent SOF: no record (there was no link to lose)");
+
+  // ---- the cable is pulled, then a charger is plugged in
+  usbLinkInit(u); sc = Scene(); drive(u, sc, 0, 1000);
+  sc.vbus = false; sc.sof = false; drive(u, sc, 1020, 5000);
+  sc.vbus = true; r = drive(u, sc, 5020, 600000, 20);
+  ck(r.death == 0, "cable out (no VBUS), then a charger: the old host does not count -- no record");
+
+  // ---- a live link dies on USB power
+  usbLinkInit(u); sc = Scene();
+  drive(u, sc, 0, 1000, 20);                     // a live host first; SOF last moves at 1000
+  sc.sof = false; sc.tok = false; sc.plug = false; sc.wr = 5; sc.rd = 2;
+  r = drive(u, sc, 1020, 3980, 20);
+  ck(r.death == 0 && !u.dead, "no SOF for under 3 s: nothing yet");
   r = drive(u, sc, 4000, 4000, 20);
-  ck(r.off == 1 && r.full == 0 && r.lastWhy == USBLINK_WHY_NOSOF, "no SOF for 3 s on USB power: one LIGHT heal (pull-up only), why=nosof");
-  r = drive(u, sc, 4020, 4180, 20);
-  ck(r.on == 0 && r.off + r.full == 0, "the pull-up stays off for under 200 ms");
-  r = drive(u, sc, 4200, 4400, 20);
-  ck(r.on == 1, "and comes back on at 200 ms");
-  r = drive(u, sc, 4400, 4000 + 29000, 20);
-  ck(r.off + r.full == 0, "the second try waits for the 30 s backoff");
-  r = drive(u, sc, 4000 + 29000, 4000 + 31000, 20);
-  ck(r.full == 1 && r.off == 0, "second try at 30 s, and it is FULL (controller reset)");
-  r = drive(u, sc, 4000 + 31000, 4000 + 30000 + 299000, 100);
-  ck(r.off + r.full == 0, "the third waits 5 min");
-  r = drive(u, sc, 4000 + 30000 + 299000, 4000 + 30000 + 302000, 20);
-  ck(r.full == 1, "third try at +5 min, FULL");
-  r = drive(u, sc, 4000 + 30000 + 302000, 4000 + 30000 + 302000 + 7200000, 200);
-  ck(r.off + r.full == 0, "and then never again in that episode (a wall charger is left alone)");
-  ck(u.heals[USBLINK_WHY_NOSOF] == 3, "three nosof heals counted");
-  // SOF comes back, the episode resets; it goes again: heals again
-  uint32_t t = 4000 + 30000 + 302000 + 7200000;
-  sc.sof = true; drive(u, sc, t, t + 1000, 20);
-  sc.sof = false; r = drive(u, sc, t + 1020, t + 5000, 20);
-  ck(r.off == 1, "SOF back then gone again: a new episode heals again");
+  ck(r.death == 1 && u.dead && u.deaths == 1 && u.deadAtMs == 4000, "no SOF for 3 s on USB power: ONE death record, at 3 s");
+  ck(u.lastWr == 5 && u.lastRd == 2 && u.plugFlaps == 1, "with the FIFO addresses and the plug flap it saw");
+  r = drive(u, sc, 4020, 63980, 20);
+  ck(r.death == 0 && r.alive == 0, "nothing more for the next 60 s");
+  r = drive(u, sc, 64000, 64000, 20);
+  ck(r.alive == 1, "the alive record at exactly 60 s after the death");
+  ck(u.loopsSinceDeath == 3000 && !u.sofBackSinceDeath, "counting the loop passes since the death, SOF still gone");
+  // SOF comes back, then dies again: counted, never stored again this boot
+  sc.sof = true; drive(u, sc, 64020, 70000, 20);
+  ck(!u.dead && u.sofBackSinceDeath, "SOF back: the link reads alive again");
+  sc.sof = false;
+  r = drive(u, sc, 70020, 70000 + 3600000, 20);
+  ck(u.deaths == 2 && r.death == 0 && r.alive == 0, "a second death that boot: counted (deaths=2), NOT stored (rate limit)");
 
-  // ---- the SD transfer guard: samples 600 ms apart with the frame unchanged
-  // (it wraps every 2048 ms) are not proof of a dead host
-  usbLinkInit(u, 0); sc = Scene(); sc.sof = false;
-  r = drive(u, sc, 0, 60000, 600);
-  ck(r.off + r.full == 0, "samples more than 500 ms apart never count as no-SOF");
-
-  // ---- the wake heal
-  usbLinkInit(u, 0); sc = Scene(); sc.tok = false;
-  drive(u, sc, 0, 61000, 20);                      // SOF alive, nobody polling, no lines
-  usbLinkOnWake(u, true, 61000);
-  r = drive(u, sc, 61020, 61100, 20);
-  ck(r.off == 1 && r.lastWhy == USBLINK_WHY_WAKE, "wake on USB power, no polling or lines for 60 s: one light heal");
-  drive(u, sc, 61120, 61500, 20);
-  usbLinkOnWake(u, true, 70000);
-  r = drive(u, sc, 70020, 70100, 20);
-  ck(r.off == 0, "a second wake within a minute does not heal again");
-  usbLinkInit(u, 0); sc = Scene(); sc.tok = false;
-  drive(u, sc, 0, 61000, 20);
-  sc.tok = true; drive(u, sc, 61020, 61040, 20);   // the host polls once
-  usbLinkOnWake(u, true, 61060);
-  r = drive(u, sc, 61080, 61200, 20);
-  ck(r.off == 0, "a host that polled recently is on the port: a wake does not cut it off");
-  usbLinkInit(u, 0); sc = Scene(); sc.tok = false;
-  drive(u, sc, 0, 61000, 20);
-  usbLinkOnRx(u, 60500);
-  usbLinkOnWake(u, true, 61000);
-  r = drive(u, sc, 61020, 61200, 20);
-  ck(r.off == 0, "a console line in the last minute: no wake heal");
-  usbLinkInit(u, 0); sc = Scene(); sc.tok = false;
-  drive(u, sc, 0, 61000, 20);
-  usbLinkOnWake(u, false, 61000);
-  r = drive(u, sc, 61020, 61200, 20);
-  ck(r.off == 0, "a wake on battery: no heal");
-
-  // ---- the stall heal
-  usbLinkInit(u, 0); sc = Scene(); sc.wr = 40; sc.rd = 8;
-  drive(u, sc, 0, 5000, 20);                       // past the rx grace
-  r = drive(u, sc, 5020, 5020 + 4900, 20);
-  ck(r.off + r.full == 0, "polling host, data waiting, FIFO stuck: not yet at 4.9 s");
-  r = drive(u, sc, 5020 + 4920, 5020 + 5200, 20);
-  ck(r.full == 1 && r.lastWhy == USBLINK_WHY_STALL, "stuck for 5 s: a FULL heal, why=stall");
-  usbLinkInit(u, 0); sc = Scene(); sc.wr = 40; sc.rd = 8;
-  r = Run();
-  for (uint32_t t2 = 0; t2 < 60000; t2 += 20) {
-    sc.rd = (uint8_t)((t2 / 100) % 64); sc.wr = (uint8_t)(sc.rd + 5);   // data moving
-    uint8_t a = usbLinkTick(u, sc.next(), t2);
-    if (a == USBLINK_PULL_OFF || a == USBLINK_PULL_OFF_FULL) r.off++;
+  // ---- a flapping host (a sleeping Mac): a hundred deaths, one record
+  usbLinkInit(u); sc = Scene();
+  int recs = 0; uint32_t t = 0;
+  for (int i = 0; i < 100; i++) {
+    sc.sof = true; Run a = drive(u, sc, t, t + 1000, 20); t += 1020;
+    sc.sof = false; Run b = drive(u, sc, t, t + 4000, 20); t += 4020;
+    recs += a.death + b.death;
   }
-  ck(r.off == 0, "data waiting but the read address moves: a busy link, no heal");
-  usbLinkInit(u, 0); sc = Scene(); sc.wr = 40; sc.rd = 8; sc.tok = false;
-  r = drive(u, sc, 0, 60000, 20);
-  ck(r.off + r.full == 0, "data waiting and nobody polling (port closed): no heal");
-  usbLinkInit(u, 0); sc = Scene(); sc.wr = 40; sc.rd = 8;
-  r = Run();
-  for (uint32_t t2 = 0; t2 < 60000; t2 += 20) {
-    if (t2 % 2000 == 0) usbLinkOnRx(u, t2);        // a console session typing
-    uint8_t a = usbLinkTick(u, sc.next(), t2);
-    if (a == USBLINK_PULL_OFF || a == USBLINK_PULL_OFF_FULL) r.off++;
-  }
-  ck(r.off == 0, "lines arriving from the host: never a stall heal");
+  ck(u.deaths == 100 && recs == 1, "100 SOF losses in one boot: one death record");
 
-  // ---- USBRESET
-  usbLinkInit(u, 0); sc = Scene();
-  usbLinkRequest(u, USBLINK_WHY_CMD, false, 1000, 300);
-  r = drive(u, sc, 1000, 1280, 20);
-  ck(r.off == 0, "USBRESET waits 300 ms so its reply can leave");
-  r = drive(u, sc, 1300, 1320, 20);
-  ck(r.off == 1 && r.lastWhy == USBLINK_WHY_CMD, "then a light heal, why=cmd");
-  usbLinkInit(u, 0); sc = Scene();
-  usbLinkRequest(u, USBLINK_WHY_CMD, true, 1000, 300);
-  r = drive(u, sc, 1000, 1400, 20);
-  ck(r.full == 1, "USBRESET FULL resets the controller too");
+  // ---- the gap guard: a long pause between samples proves nothing
+  usbLinkInit(u); sc = Scene(); drive(u, sc, 0, 1000);
+  sc.sof = false;
+  r = drive(u, sc, 1600, 1600 + 600000, 600);
+  ck(r.death == 0, "samples 600 ms apart with the frame unchanged (it can wrap): no record");
 
-  // ---- a stamp later than the tick's now (handleSerial reads millis() after loop's top)
-  usbLinkInit(u, 0); sc = Scene(); sc.tok = false;
-  drive(u, sc, 0, 61000, 20);
-  usbLinkOnRx(u, 61010);                           // later than the wake's now below
-  usbLinkOnWake(u, true, 61000);
-  r = drive(u, sc, 61020, 61200, 20);
-  ck(r.off == 0, "a line stamped after the wake's now still counts as recent (no 49-day wrap)");
+  // ---- a stamp later than now (handleSerial reads millis() after the tick)
+  usbLinkInit(u); sc = Scene(); drive(u, sc, 0, 1000);
+  usbLinkOnRx(u, 1100);
+  ck(usbLinkAgo(1050, u.lastRxMs) == 0, "a stamp after now reads 0 ms, not 49 days");
+
+  // ---- the record format
+  UsbDeathRec d; memset(&d, 0, sizeof d);
+  d.magic = USBDEATH_MAGIC; d.version = USBDEATH_VERSION; d.kind = USBDEATH_DEATH;
+  d.upMs = 113000; d.deadAtMs = 113000; d.sofAgoMs = 3000; d.tokAgoMs = 3020; d.rxAgoMs = 24000;
+  d.heap = 251000; d.usbErr = 2; d.plugFlaps = 1; d.renderAvgUs = 41000; d.renderMaxUs = 90000;
+  d.deaths = 1; d.cpuMhz = 240; d.scrOff = 0; d.dim = 1; d.flushFull = 1; d.ep1Wr = 5; d.ep1Rd = 2;
+  d.plug = 0; d.vbus = 1;
+  char line[320];
+  usbDeathFormat(line, sizeof line, d, "main");
+  ck(strcmp(line, "death up=113s dead_at=113s sof=3000ms tok=3020ms rx=24000ms scr=main off=0 dim=1 cpu=240 "
+                  "flush=full render=41000/90000us heap=251000 ep1=5/2 err=2 flaps=1 plug=0 vbus=1 deaths=1") == 0,
+     "the death line carries every field");
+  UsbDeathRec a = d; a.kind = USBDEATH_ALIVE; a.upMs = 173000; a.loops = 600; a.sofBack = 0;
+  usbDeathFormat(line, sizeof line, a, "main");
+  ck(strstr(line, "alive up=173s dead_at=113s ") == line && strstr(line, " loops=600 sofback=0") != nullptr,
+     "the alive line adds loops= and sofback=");
+  ck(usbDeathValid(d, sizeof d), "a record this build wrote is valid");
+  ck(!usbDeathValid(d, sizeof d - 1) && !usbDeathValid(d, sizeof d + 4), "a blob of any other length is not");
+  UsbDeathRec x = d; x.magic ^= 1; ck(!usbDeathValid(x, sizeof x), "nor one with the wrong magic");
+  x = d; x.kind = 7; ck(!usbDeathValid(x, sizeof x), "nor one of an unknown kind");
+  x = d; x.version = USBDEATH_VERSION + 1; ck(!usbDeathValid(x, sizeof x), "nor one of another version");
 }
 
 // ---------------------------------------------------------------- part 2
-static void pump(int ms) { uint32_t t0 = millis(); while (millis() - t0 < (uint32_t)ms) { usleep(2000); loop(); } }
+// The clock is frozen and stepped, so 60 s of loop() runs in moments.
+static void step(uint32_t ms, uint32_t dt = 20) { for (uint32_t t = 0; t < ms; t += dt) { emuClockStep(dt); loop(); } }
+
+typedef std::map<std::string, std::vector<uint8_t>> Snap;
+static Snap saveKeys() {   // the "tamapoke" namespace, as a board would hold it
+  Snap s;
+  for (auto &kv : nvs()) if (nvsKeyInNs(kv.first, NVS_SAVE_NS)) s[kv.first] = kv.second;
+  return s;
+}
+static bool rec(const char *k, UsbDeathRec &r) {
+  Preferences p; p.begin("usbdeath", true);
+  size_t n = p.getBytesLength(k);
+  bool ok = n == sizeof r && p.getBytes(k, &r, sizeof r) == n && usbDeathValid(r, n);
+  p.end();
+  return ok;
+}
 
 static void partSketch() {
+  emuFreezeClock(true);
   setup();
   for (int i = 0; i < 4; i++) render();
-  pump(50);
+  // a slow setup(): v12f stamped the clocks at its start, and the first HEALTH
+  // read sof=1677ms on a board
+  emuClockStep(1700);
+  std::string h = runLoopLine("HEALTH");
+  ck(h.find("\nusb vbus=1 plug=1 sof=0ms tok=0ms ") != std::string::npos,
+     "the first HEALTH after boot reads sof=0ms tok=0ms (sampled before the console runs)");
+  ck(h.find(" ep1=0/0 err=0 flaps=0 dead=0 deaths=0\n") != std::string::npos, "with the FIFO, errors, flaps and deaths");
+  ck(h.find("\nusbdeath prev none\n") != std::string::npos && h.find("\nusbdeath now none\n") != std::string::npos,
+     "and no death records on a clean board");
+  ck(runConsole({"USBRESET"}).find("DONE") == std::string::npos, "USBRESET is gone (v12f's heal made it worse)");
 
-  std::string h = runConsole({"HEALTH"});
-  ck(h.find("\nusb vbus=1 plug=1 sof=") != std::string::npos && h.find(" heal=0 nosof=0 wake=0 stall=0 cmd=0 last=-\n") != std::string::npos,
-     "HEALTH carries the usb line: vbus, plug, the clocks, no heals");
-  ck(h.find(" ep1=0/0 err=0 ") != std::string::npos, "with the IN FIFO addresses and the bus error count");
-
-  // ---- USBRESET through the console, then loop() carries it out
-  int off0 = g_emuUsbPullOff, on0 = g_emuUsbPullOn;
-  std::string r = runConsole({"USBRESET"});
-  ck(r.find("usb: re-enumerating in 300 ms (light)") != std::string::npos && r.find("DONE") != std::string::npos,
-     "USBRESET answers before it cuts the line");
-  pump(150);
-  ck(g_emuUsbPullOff == off0, "and nothing is pulled while the reply leaves (150 ms of loop())");
-  pump(250);
-  ck(g_emuUsbPullOff == off0 + 1, "the pull-up drops after 300 ms");
-  pump(300);
-  ck(g_emuUsbPullOn == on0 + 1, "and is handed back after 200 ms");
-  h = runConsole({"HEALTH"});
-  ck(h.find(" heal=1 nosof=0 wake=0 stall=0 cmd=1 last=cmd@") != std::string::npos, "HEALTH counts the heal: cmd=1, last=cmd@<uptime>");
-  int full0 = g_emuUsbPullOffFull;
-  runConsole({"USBRESET FULL"});
-  pump(700);
-  ck(g_emuUsbPullOffFull == full0 + 1, "USBRESET FULL resets the controller block");
-
-  // ---- the wake heal through the real screen path (a PWR key or a touch)
-  g_emuUsbTok = false;
-  screenPower(true);
-  gUsbLink.lastTokMs = millis() - 61000; gUsbLink.lastRxMs = millis() - 61000;
-  gUsbLink.lastHealMs = millis() - 61000;
-  off0 = g_emuUsbPullOff;
-  screenPower(false);
-  pump(50);
-  ck(!screenOff && g_emuUsbPullOff == off0 + 1, "the screen woken on USB power with nobody on the port: the link is re-plugged");
-  pump(300);
-
-  // ---- a console WAKE never heals: its own line proves the link works
-  screenPower(true);
-  gUsbLink.lastTokMs = millis() - 61000; gUsbLink.lastRxMs = millis() - 61000;
-  gUsbLink.lastHealMs = millis() - 61000;
-  off0 = g_emuUsbPullOff;
-  std::string w = runConsole({"WAKE"});
-  pump(50);
-  ck(!screenOff && g_emuUsbPullOff == off0, "a console WAKE turns the screen on and does NOT re-plug the link");
-  ck(w.find("\nusb vbus=1 ") != std::string::npos, "and its report carries the usb line too");
-
-  // ---- a host that is polling: a touch-wake does not cut it off
-  g_emuUsbTok = true; pump(30);
-  screenPower(true);
-  gUsbLink.lastRxMs = millis() - 61000; gUsbLink.lastHealMs = millis() - 61000;
-  off0 = g_emuUsbPullOff;
-  screenPower(false);
-  pump(50);
-  ck(g_emuUsbPullOff == off0, "a wake while a host polls the port: no heal");
-
-  // ---- no SOF on USB power: the watchdog heals by itself
-  g_emuUsbFrozen = true;
-  pump(30);
-  gUsbLink.lastSofMs = millis() - 3500;
-  off0 = g_emuUsbPullOff;
-  pump(30);
-  ck(g_emuUsbPullOff == off0 + 1, "SOF gone for 3 s on USB power: loop() heals on its own");
-  pump(300);
-
-  // ---- on battery the same silence costs nothing
-  g_emuUsb = false;
-  gUsbLink.nosofTries = 0;
-  pump(30);
-  gUsbLink.lastSofMs = millis() - 600000;
-  int all0 = g_emuUsbPullOff + g_emuUsbPullOffFull;
-  pump(100);
-  screenPower(true);
-  gUsbLink.lastTokMs = millis() - 600000; gUsbLink.lastRxMs = millis() - 600000; gUsbLink.lastHealMs = millis() - 600000;
-  screenPower(false);
-  pump(100);
-  ck(g_emuUsbPullOff + g_emuUsbPullOffFull == all0, "on battery: no SOF for 10 min and a wake -- nothing is touched");
-  std::string hb = runConsole({"HEALTH"});
-  ck(hb.find("\nusb vbus=0 ") != std::string::npos, "HEALTH says vbus=0");
-  // the CPU policy is unchanged by any of this (power_test pins 80/240)
-  screenPower(true);
-  ck(getCpuFrequencyMhz() == 80, "screen off on battery: still 80 MHz");
-  screenPower(false);
+  // ---- on battery a silent bus writes nothing
+  g_emuUsb = false; g_emuUsbFrozen = true;
+  step(10000);
+  ck(nvs().count("usbdeath/d") == 0, "on battery: SOF gone 10 s -- no record");
   g_emuUsb = true; g_emuUsbFrozen = false;
+  step(500);
+
+  // ---- the link dies on USB power
+  Snap before = saveKeys();
+  size_t keysBefore = nvsNamespaceKeys();
+  g_emuUsbFrozen = true; g_emuUsbTok = false; g_emuUsbWr = 9; g_emuUsbRd = 3;
+  step(2900);
+  ck(nvs().count("usbdeath/d") == 0, "SOF gone 2.9 s: no record yet");
+  std::string w = capture([]{ step(200); });
+  UsbDeathRec d, a;
+  ck(rec("d", d) && d.kind == USBDEATH_DEATH, "SOF gone 3 s on USB power: a death record in NVS");
+  ck(w.find("usb: death record stored") != std::string::npos, "and the console says so (into the TX buffer)");
+  ck(d.sofAgoMs >= 3000 && d.sofAgoMs < 3100 && d.vbus == 1 && d.plug == 0 && d.ep1Wr == 9 && d.ep1Rd == 3,
+     "it holds the SOF age, VBUS, plug and the FIFO addresses");
+  ck(d.cpuMhz == getCpuFrequencyMhz() && d.scrOff == (screenOff ? 1 : 0) && d.heap > 0 && d.deaths == 1,
+     "and the CPU clock, screen, heap and death count");
+  ck(nvs().count("d") == 0 && nvs().count("a") == 0, "nothing is written under a bare key in the save's namespace");
+  ck(saveKeys() == before && (size_t)nvsNamespaceKeys() == keysBefore,
+     "the save's namespace is byte-identical across the death write");
+  ck(nvs().count("usbdeath/a") == 0, "no alive record yet");
+
+  // ---- 60 s later: is loop() still running?
+  step(57000, 50);
+  ck(nvs().count("usbdeath/a") == 0, "at +57 s: still no alive record");
+  step(3500, 50);
+  ck(rec("a", a) && a.kind == USBDEATH_ALIVE && a.deadAtMs == d.deadAtMs && a.loops > 1000 && a.sofBack == 0,
+     "at +60 s: the alive record -- same death, loop() still ran (loops>1000), SOF still gone");
+  h = runConsole({"HEALTH"});
+  ck(h.find("\nusb vbus=1 plug=0 ") != std::string::npos && h.find(" dead=1 deaths=1\n") != std::string::npos,
+     "HEALTH: plug=0 dead=1 deaths=1");
+  ck(h.find("\nusbdeath now death up=") != std::string::npos && h.find("\nusbdeath now alive up=") != std::string::npos &&
+     h.find(" loops=") != std::string::npos, "HEALTH prints this boot's death and alive records");
+
+  // ---- SOF back, then dead again: counted, never written again this boot
+  std::vector<uint8_t> d0 = nvs()["usbdeath/d"];
+  g_emuUsbFrozen = false; step(1000);
+  g_emuUsbFrozen = true; step(65000, 50);
+  ck(gUsbLink.deaths == 2 && nvs()["usbdeath/d"] == d0, "a second death the same boot: deaths=2, the stored record untouched");
+
+  // ---- the next boot prints what the last one left
+  g_emuUsbFrozen = false;
+  std::string b = capture([]{ usbLinkSetup(); });
+  ck(b.find("usbdeath prev death up=") != std::string::npos && b.find("usbdeath prev alive up=") != std::string::npos,
+     "the next boot prints the previous run's death and alive records");
+  ck(b.find("usbdeath now none") != std::string::npos, "and nothing for the new boot yet");
+  h = runConsole({"HEALTH"});
+  ck(h.find("\nusbdeath prev death up=") != std::string::npos, "HEALTH keeps printing them");
+
+  // ---- an alive record left from an OLDER death is not paired with a new one
+  { UsbDeathRec st = a; st.deadAtMs += 5; Preferences p; p.begin("usbdeath", false); p.putBytes("a", &st, sizeof st); p.end(); }
+  b = capture([]{ usbLinkSetup(); });
+  ck(b.find("usbdeath prev death up=") != std::string::npos && b.find("usbdeath prev alive none") != std::string::npos,
+     "an alive record whose dead_at does not match: reported as none (loop() may have died)");
+
+  // ---- WIPE (a factory reset) never reaches the record; the record never reaches the save
+  Snap s0 = saveKeys();
+  runConsole({"USBDEATH CLEAR"});
+  ck(nvs().count("usbdeath/d") == 0 && nvs().count("usbdeath/a") == 0, "USBDEATH CLEAR removes both records");
+  ck(saveKeys() == s0, "and leaves every key of the save byte-identical");
+  { Preferences p; p.begin("usbdeath", false); p.putBytes("d", &d, sizeof d); p.end(); }
+  std::string wp = runConsole({"WIPE"});
+  ck(nvsNamespaceKeys() == 0 && nvs().count("usbdeath/d") == 1,
+     "WIPE empties the save's namespace and leaves the usbdeath record (own namespace)");
+
+  // ---- a new death clears the alive record an older death left
+  { UsbDeathRec st = a; Preferences p; p.begin("usbdeath", false); p.putBytes("a", &st, sizeof st); p.end(); }
+  usbLinkSetup();
+  g_emuUsbFrozen = false; step(500);
+  g_emuUsbFrozen = true; step(3500);
+  ck(rec("d", d) && d.kind == USBDEATH_DEATH && nvs().count("usbdeath/a") == 0,
+     "a new death record removes the old alive record (it belonged to an older death)");
+
+  // ---- low on NVS: the record stays in RAM
+  { Preferences p; p.begin("usbdeath", false); p.remove("d"); p.end(); }
+  usbLinkSetup();
+  g_emuUsbFrozen = false; step(500);
+  g_emuNvsLow = true; g_emuUsbFrozen = true;
+  step(3500);
+  ck(nvs().count("usbdeath/d") == 0, "NVS low on space: the death record is NOT written");
+  h = runConsole({"HEALTH"});
+  ck(h.find("\nusbdeath now death up=") != std::string::npos && h.find("\nusbdeath skipped=1\n") != std::string::npos,
+     "it is still in HEALTH (RAM), with skipped=1");
+  g_emuNvsLow = false; g_emuUsbFrozen = false; g_emuUsbTok = true;
 }
 
 int main(){

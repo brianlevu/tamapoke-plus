@@ -24,6 +24,9 @@
 #include "dex.h"
 #include "home.h"
 #include "sdmon.h"
+#include "species.h"
+#include "inventory.h"
+#include "link.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -49,7 +52,7 @@ bool inPetZone(int16_t x, int16_t y);
 void uiCareArcProbe(int i, float f, int *x, int *y, uint16_t *fill, uint16_t *track);
 void renderReport();
 extern bool martOpen, exploreOpen, gShadowOff;
-void startTrainerBattle(uint8_t idx, bool hard); extern uint8_t btlMenu; void battleTap(int16_t x, int16_t y);
+void startTrainerBattle(uint8_t idx, bool hard); extern uint8_t btlMenu; void battleTap(int16_t x, int16_t y); bool btlBackHit(int16_t x, int16_t y);
 
 static int fails = 0;
 static void ck(bool c, const char *m) { printf("  %s  %s\n", c ? "ok  " : "FAIL", m); if (!c) fails++; }
@@ -121,7 +124,8 @@ static void checkScreen(const char *what, int wantScene) {
     if (c < 4.5f) { bad++; printf("        %-14s at %d,%d size %d: %.2f:1 (ink %04X, worst pixel %04X at %d,%d)\n", t.s.c_str(), t.x, t.y, t.size, c, t.col, gWC, gWX, gWY); }
   }
   snprintf(m, sizeof m, "%s: %d strings over the scene, worst %.2f:1 (\"%s\"), all >= 4.5:1", what, n, worst, worstS.c_str());
-  ck(n >= 8 && bad == 0, m);
+  // v13e: 7 -- the two side-tab labels (PARTY, WILD) over the scene went with nav B
+  ck(n >= 7 && bad == 0, m);
   // the arcs: drawn opaque over the picture, filled part and empty track
   int arcsOk = 0;
   for (int i = 0; i < 4; i++) {
@@ -361,28 +365,85 @@ int main() {
     renderReport();
   }
 
-  printf("== the battle move list leaves through the shared BACK pill (v12c)\n");
+  printf("== the battle move list leaves through the nav strip (v13f: the white pill is gone)\n");
   {
-    martOpen = true; emuClockStep(100); render();
-    uint16_t pillFill = gfx->buffer()[410 * 466 + 180];
-    uint16_t pillRim = gfx->buffer()[388 * 466 + 233];
-    martOpen = false;
     pet.fullness = pet.joy = pet.energy = pet.hygiene = 80;
     startTrainerBattle(3, false); btlMenu = 1;
     emuClockStep(4000); render();
     const uint16_t *fb = gfx->buffer();
     char m[160];
-    snprintf(m, sizeof m, "btlmoves: the exit is the shared pill (fill %04X = %04X, rim %04X = %04X)", fb[424 * 466 + 190], pillFill, fb[402 * 466 + 233], pillRim);
-    ck(fb[424 * 466 + 190] == pillFill && fb[402 * 466 + 233] == pillRim, m);
-    // a 6 px drawn gap between the move grid's last ink row and the pill's rim
-    int lastInk = -1;
-    for (int y = 401; y >= 340 && lastInk < 0; y--)
-      for (int x = 100; x <= 366; x++) if (fb[y * 466 + x] == pillRim) { lastInk = y; break; }
-    snprintf(m, sizeof m, "btlmoves: the grid's last ink row is y %d, pill rim y 402: a drawn gap of %d px (>= 6)", lastInk, 402 - lastInk - 1);
-    ck(lastInk >= 0 && 402 - lastInk - 1 >= 6, m);
-    // the tap bands: the bottom row's band ends where BACK's starts, with room
-    btlMenu = 1; battleTap(233, 397);
-    ck(btlMenu == 0, "a tap at y 397 (BACK's band) leaves the move list");
+    snprintf(m, sizeof m, "btlmoves: the strip's ink fills the bottom (px at y 450 = %04X)", fb[450 * 466 + 233]);
+    ck(fb[450 * 466 + 233] == 0x2946, m);
+    // a tap at y 397 is above the strip: not a BACK hit any more
+    ck(!btlBackHit(233, 397) && !btlBackHit(233, 405), "a tap above the strip (y 397, 405) is NOT a BACK hit");
+    ck(btlBackHit(233, 406) && btlBackHit(233, 420) && btlBackHit(130, 430) && btlBackHit(300, 440) && !btlBackHit(60, 440),
+       "the strip's chord (y 406 down, on the glass) is the hit area");
+    btlMenu = 1; battleTap(233, 420);
+    ck(btlMenu == 0, "a tap on the strip leaves the move list");
+  }
+
+  printf("== disabled chips on the battle bag and switch lists keep readable text (v12f)\n");
+  {
+    // Cell 0 is disabled in both: on the switch list it is the creature already
+    // out; in the bag it is a ball with no wild target. Inside the cell (6 px in,
+    // clear of the outline) the old grey 0x8410 must be gone, and the new text
+    // colour must be there; and it must read >= 4.5:1 on the dimmed fill.
+    // the cell's rect from the sketch (v13c: the switch sheet has its own rows)
+    int cx0 = 69, cy0 = 270, cw = 160, ch = 54;   // BTL_CELL_X(0), BTL_CELL_Y(0), BTL_CELL_W, BTL_CELL_H
+    auto scan = [&](const char *what) {
+      const uint16_t *fb = gfx->buffer();
+      int old = 0, now = 0;
+      for (int y = cy0 + 6; y < cy0 + ch - 6; y++)
+        for (int x = cx0 + 6; x < cx0 + cw - 6; x++) {
+          if (fb[y * 466 + x] == 0x8410) old++;
+          if (fb[y * 466 + x] == UI_DISABLED_TEXT) now++;
+        }
+      char m[200];
+      snprintf(m, sizeof m, "%s: disabled chip text is UI_DISABLED_TEXT (%d px), none of the old 0x8410 grey (%d px)", what, now, old);
+      ck(now > 0 && old == 0, m);
+      snprintf(m, sizeof m, "%s: it reads %.2f:1 on the dimmed fill (>= 4.5), against ink's %.2f:1 so it still looks disabled", what,
+               (std::max(lum(UI_DISABLED_TEXT), lum(UI_TRACK)) + 0.05f) / (std::min(lum(UI_DISABLED_TEXT), lum(UI_TRACK)) + 0.05f),
+               (std::max(lum(UI_INK), lum(UI_TRACK)) + 0.05f) / (std::min(lum(UI_INK), lum(UI_TRACK)) + 0.05f));
+      float r = (std::max(lum(UI_DISABLED_TEXT), lum(UI_TRACK)) + 0.05f) / (std::min(lum(UI_DISABLED_TEXT), lum(UI_TRACK)) + 0.05f);
+      float ri = (std::max(lum(UI_INK), lum(UI_TRACK)) + 0.05f) / (std::min(lum(UI_INK), lum(UI_TRACK)) + 0.05f);
+      ck(r >= 4.5f && r < ri - 2.0f, m);
+    };
+    startTrainerBattle(3, false); btlMenu = 2;
+    emuClockStep(4000); render();
+    { void btlSwitchCellRect(int i, int *x, int *y, int *w, int *h); btlSwitchCellRect(0, &cx0, &cy0, &cw, &ch); }
+    scan("btlswitch");
+    // v13p: a gym fight leaves the Poke Balls off the bag's sheet, so there is
+    // no disabled bag chip left to scan (v13k-v13o scanned the greyed ball).
+    // The disabled word is still scanned below, on the link fight's BAG.
+    bag.add(IT_POKEBALL);
+    startTrainerBattle(3, false); btlMenu = 3;
+    {
+      int btlBagCellItem(int cell); uint8_t btlBagPages();
+      extern uint8_t btlBagPage;
+      int at = -1;
+      for (uint8_t pg = 0; pg < btlBagPages() && at < 0; pg++) {
+        btlBagPage = pg;
+        for (int c = 0; c < 4; c++) if (btlBagCellItem(c) == IT_POKEBALL) { at = c; break; }
+      }
+      btlBagPage = 0;
+      ck(at < 0, "btlbag: a gym fight's bag has no POKE BALL on it (v13p)");
+    }
+    // v13c merge: the battle menu's BAG is disabled in a link fight, and its
+    // word took ello-fixes' UI_DISABLED_TEXT (the battle lane drew 0x8410).
+    // Only the word's rows are scanned: the icon and the cell border are not
+    // text (v13e: they use UI_DISABLED_TEXT too; no caller draws 0x8410 now).
+    {
+      extern bool btlLink, btlLinkHost; extern uint8_t btlMyAct; extern Link lan;
+      void btlMenuCellRect(int i, int *x, int *y, int *w, int *h);
+      startTrainerBattle(3, false); btlMenu = 0;
+      uint8_t was = lan.state;
+      btlLink = btlLinkHost = true; btlMyAct = 0; lan.state = LINK_READY;
+      emuClockStep(4000); render();
+      int x, y, w, h; btlMenuCellRect(1, &x, &y, &w, &h);
+      cx0 = x + 14; cy0 = y + 39; cw = w - 28; ch = h - 39;   // the word: rows y+45..y+h-7, clear of the rounded border
+      scan("link-fight BAG word");
+      btlLink = btlLinkHost = false; lan.state = was;
+    }
   }
 
   printf(fails ? "scene_test: %d FAILED\n" : "scene_test: all passed\n", fails);

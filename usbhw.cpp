@@ -1,14 +1,11 @@
-// The board half of the USB link watchdog: raw USB-Serial-JTAG registers.
+// The board half of the USB link monitor: raw USB-Serial-JTAG registers, read
+// only. The one write is INT_CLR for the latch bits this file owns (below).
 // The emulator never compiles this file (tools/emu/build.sh lists its sources);
 // host_impl.cpp has the stand-ins.
 #include <Arduino.h>
 #include "HWCDC.h"
 #include "usbhw.h"
 #include "soc/usb_serial_jtag_reg.h"
-#include "esp_private/periph_ctrl.h"
-#pragma GCC diagnostic ignored "-Wvolatile"
-#include "hal/usb_serial_jtag_ll.h"
-#pragma GCC diagnostic warning "-Wvolatile"
 
 // The latched bits this file owns. HWCDC's ISR owns IN_EMPTY, OUT_RECV_PKT and
 // BUS_RESET (enabled, so they interrupt); the IDF connection monitor behind
@@ -22,6 +19,7 @@ static uint32_t gUsbErr = 0;
 
 void usbHwSample(UsbLinkSample &s, bool vbus) {
   s.vbus = vbus;
+  s.plug = HWCDC::isPlugged();
   s.frame = (uint16_t)(REG_READ(USB_SERIAL_JTAG_FRAM_NUM_REG) & USB_SERIAL_JTAG_SOF_FRAME_INDEX_V);
   uint32_t raw = REG_READ(USB_SERIAL_JTAG_INT_RAW_REG);
   uint32_t mine = raw & (USBHW_TOKEN | USBHW_ERRS);
@@ -37,33 +35,3 @@ void usbHwSample(UsbLinkSample &s, bool vbus) {
 uint32_t usbHwErrors() { return gUsbErr; }
 
 bool usbHwPlugged() { return HWCDC::isPlugged(); }
-
-void usbHwPullOff(bool full) {
-  if (full) {
-    // The block's reset clears its interrupt enables; put back exactly what
-    // HWCDC had, or the serial would stay deaf after the host comes back.
-    uint32_t ena = REG_READ(USB_SERIAL_JTAG_INT_ENA_REG);
-    REG_WRITE(USB_SERIAL_JTAG_INT_ENA_REG, 0);
-    PERIPH_RCC_ATOMIC() {
-      usb_serial_jtag_ll_reset_register();
-    }
-    REG_WRITE(USB_SERIAL_JTAG_INT_CLR_REG, ena);
-    REG_WRITE(USB_SERIAL_JTAG_INT_ENA_REG, ena);
-  }
-  // Every pull off, under software control: with the host's own 15k pull-downs
-  // the lines sit at SE0, which is what a host reads as "unplugged".
-  uint32_t c = REG_READ(USB_SERIAL_JTAG_CONF0_REG);
-  c &= ~(USB_SERIAL_JTAG_DP_PULLUP | USB_SERIAL_JTAG_DP_PULLDOWN |
-         USB_SERIAL_JTAG_DM_PULLUP | USB_SERIAL_JTAG_DM_PULLDOWN);
-  c |= USB_SERIAL_JTAG_PAD_PULL_OVERRIDE;
-  REG_WRITE(USB_SERIAL_JTAG_CONF0_REG, c);
-}
-
-void usbHwPullOn() {
-  // HWCDC::begin(): internal PHY, no pull override, D+ pull-up on, pads on.
-  uint32_t c = REG_READ(USB_SERIAL_JTAG_CONF0_REG);
-  c &= ~(USB_SERIAL_JTAG_PAD_PULL_OVERRIDE | USB_SERIAL_JTAG_DP_PULLDOWN |
-         USB_SERIAL_JTAG_DM_PULLUP | USB_SERIAL_JTAG_DM_PULLDOWN | USB_SERIAL_JTAG_PHY_SEL);
-  c |= USB_SERIAL_JTAG_DP_PULLUP | USB_SERIAL_JTAG_USB_PAD_ENABLE;
-  REG_WRITE(USB_SERIAL_JTAG_CONF0_REG, c);
-}

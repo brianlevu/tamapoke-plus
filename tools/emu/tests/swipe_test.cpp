@@ -20,7 +20,10 @@ void FakeESP::restart(){exit(0);}
 int FakeSerial::available(){return 0;}
 String FakeSerial::readStringUntil(char){return String("");}
 void setup(); void render(); void onSwipe(int dir); void onSwipeV(int dir);
+void wildCellRect(int i, int *x, int *y, int *w, int *h);
 void onTap(int16_t x, int16_t y);
+void uiNavTabRect(int dir, int *x, int *y, int *w, int *h);
+void uiGrowCancel();
 void onRim(int dir);
 uint16_t regionDexSize(uint8_t r); int16_t regionDexAt(uint8_t r, uint16_t i); int uiGalleryPerPage();
 int uiTileIndex(); void uiTileGo(int i);
@@ -57,6 +60,7 @@ static uint8_t RPICK_PER_PAGE_T(){ uint8_t n=rpickRegions(rpickModeNow()), p=rpi
 static int bad=0;
 static void clearAll(){
   gymPick=galleryPick=false;
+  uiGrowCancel();   // v13k: a grow left running by the last step would swallow the next gesture
   cardOpen=galleryOpen=clockOpen=kbOpen=menuOpen=partyOpen=partyPick=false;
   trainOpen=movePickOpen=battleOpen=gymOpen=playerOpen=boxOpen=pickOpen=false;
   exploreOpen=false;
@@ -68,7 +72,26 @@ static void clearAll(){
 // moved from the horizontal swipe to the RIM, which is what freed the
 // horizontal axis to mean one thing. The bug this guards is unchanged: a paged
 // screen that CLOSES instead of paging.
+bool uiPageTabsShown(); uint8_t uiPagerPages();
+static void tabTap(int dir){ int x, y, w, h; uiNavTabRect(dir, &x, &y, &w, &h); onTap((int16_t)(x + w / 2), (int16_t)(y + h / 2)); }
+// v13k R1: a screen with side tabs pages with them alone. The right tab moves
+// on a page and WRAPS from the last to the first; the rim moves nothing.
+static bool checkTabs(const char *name, bool *open, uint8_t *page){
+  if (!uiPageTabsShown()) return false;
+  uint8_t n = uiPagerPages();
+  *page = 0;
+  onRim(1);
+  if (*page != 0) { printf("FAIL  %-10s a rim drag still pages it (page=%u)\n", name, *page); bad++; return true; }
+  tabTap(1);
+  if (!*open) { printf("FAIL  %-10s closed while paging\n", name); bad++; return true; }
+  if (*page != 1) { printf("FAIL  %-10s did not advance a page (page=%u)\n", name, *page); bad++; return true; }
+  *page = (uint8_t)(n - 1); tabTap(1);
+  if (!*open || *page != 0) { printf("FAIL  %-10s the right tab does not wrap to page 1 (%u of %u)\n", name, *page, n); bad++; return true; }
+  printf("PASS  %-10s pages with its side tabs, wraps, and ignores the rim\n", name);
+  return true;
+}
 static void check(const char *name, bool *open, uint8_t *page){
+  if (checkTabs(name, open, page)) return;
   *page = 0;
   onRim(1);
   if (!*open) { printf("FAIL  %-10s closed while paging\n", name); bad++; return; }
@@ -115,10 +138,10 @@ int main(){
   // Every species must be reachable: it was capped at 10 flat pages when the dex
   // was 151 long, which silently hid everything past 160 once it grew to 386.
   clearAll(); galleryOpen=true; galleryPick=false; galleryDetail=0; galleryPage=0; galleryRegion=0;
-  onRim(1);
+  tabTap(1);   // v13k R1: the grid's side tabs
   if (!galleryOpen) { printf("FAIL  gallery    closed while paging\n"); bad++; }
   else if (galleryPage != 1) { printf("FAIL  gallery    did not advance (page=%u)\n", galleryPage); bad++; }
-  else printf("PASS  %-10s pages on the rim\n", "gallery");
+  else printf("PASS  %-10s pages with its side tabs\n", "gallery");
   {
     // walk every region to its last page and tick off what it can show
     static bool seen[DEX_COUNT + 1] = { false };
@@ -136,7 +159,7 @@ int main(){
           int d = regionDexAt((uint8_t)r, (uint16_t)(p * per + i));
           if (d >= 1 && d <= DEX_COUNT) seen[d] = true;
         }
-        onRim(1);
+        if (p < pages - 1) tabTap(1);   // the tabs wrap, so stop on the last page
       }
       if (galleryPage != pages - 1) {
         printf("FAIL  gallery    %s stops at page %d of %d\n",
@@ -242,7 +265,7 @@ int main(){
     onSwipe(-1);                       // the first world-facing stop is Explore
     if (!exploreOpen) { printf("FAIL  explore    is not beside the main screen\n"); bad++; }
     else printf("PASS  %-10s is beside the main screen\n", "explore");
-    onTap(233, 334);                    // the large Explore action
+    { int x, y, w, h; wildCellRect(0, &x, &y, &w, &h); onTap((int16_t)(x + w / 2), (int16_t)(y + h / 2)); }   // v13e: the EASY cell starts it
     if (!battleOpen || !btlWild || exploreOpen) {
       printf("FAIL  explore    its primary action does not start a wild battle\n"); bad++;
     } else printf("PASS  %-10s starts a wild battle from its primary action\n", "explore");
@@ -250,8 +273,8 @@ int main(){
     onSwipe(-1);
     onSwipe(-1);
     onSwipe(-1);                       // Gyms follows Explore, Mart
-    if (!gymOpen || !gymPick) { printf("FAIL  gyms       does not open on the region chooser\n"); bad++; }
-    else printf("PASS  %-10s opens on the region chooser\n", "gyms");
+    if (!gymOpen || !gymPick) { printf("FAIL  gyms       does not open on its GYM / LINK choice\n"); bad++; }
+    else printf("PASS  %-10s opens on its GYM / LINK choice (v13k)\n", "gyms");
     // and a swipe DOWN out of a ladder returns to it -- one step of depth, not
     // a page off the front, which is what used to do this job
     gymPick = false; gymRegion = 2; gymPage = 0;
@@ -278,17 +301,17 @@ int main(){
     uint8_t nreg  = rpickRegions(rpickModeNow());
     uint8_t pages = rpickPageCount(rpickModeNow());
     if (pages < 2) { printf("FAIL  dexpick    expected >1 page for %u regions\n", nreg); bad++; }
-    onRim(1);
+    tabTap(1);   // v13k R1: the chooser's side tabs replace its dots and the rim
     if (!galleryOpen || !galleryPick) { printf("FAIL  dexpick    closed while paging\n"); bad++; }
     else if (rpickPage != 1) { printf("FAIL  dexpick    did not advance a page (page=%u)\n", rpickPage); bad++; }
-    else printf("PASS  %-10s pages on the rim\n", "dexpick");
+    else printf("PASS  %-10s pages with its side tabs\n", "dexpick");
 
     // wrapping, in both directions, so no page can strand the player
     rpickPage = (uint8_t)(pages - 1);
-    onRim(1);
+    tabTap(1);
     if (rpickPage != 0 || !galleryPick) { printf("FAIL  dexpick    does not wrap forward to page 0\n"); bad++; }
     else printf("PASS  %-10s wraps forward rather than closing\n", "dexpick");
-    onRim(-1);
+    tabTap(-1);
     if (rpickPage != pages - 1 || !galleryPick) { printf("FAIL  dexpick    does not wrap backward\n"); bad++; }
     else printf("PASS  %-10s wraps backward rather than closing\n", "dexpick");
 
@@ -303,30 +326,27 @@ int main(){
     else printf("PASS  %-10s every region has a row across the pages\n", "dexpick");
   }
 
-  // THE GYM CHOOSER PAGES TOO, and that is not a copy of the case above: it
-  // runs in a different mode with its own region count. GYM_REGIONS became 4
-  // when Sinnoh got a ladder, so Sinnoh sits on PAGE 2 -- built, reachable only
-  // by paging, and invisible if paging does not engage here. That is the exact
-  // shape that hid Sinnoh in the Pokedex chooser.
+  // THE GYM LADDERS ARE ALL REACHABLE. Until v13k the gym chooser was a paged
+  // region list (Sinnoh sat on page 2, reachable only by paging -- the shape
+  // that hid it in the Pokedex chooser). v13k (NAVSYS 4c) replaced the list
+  // with GYM / LINK and put the region on the ladder's own R1 side tabs, so
+  // the same guarantee is now: the right tab walks EVERY ladder and wraps.
   {
     clearAll();
     gRegionArt = 0xFFFF;
-    gymOpen = true; gymPick = true; rpickPage = 0;
-    uint8_t nreg  = rpickRegions(rpickModeNow());
-    uint8_t pages = rpickPageCount(rpickModeNow());
-    if (nreg != GYM_REGIONS) { printf("FAIL  gympick    lists %u regions, not GYM_REGIONS=%d\n", nreg, (int)GYM_REGIONS); bad++; }
-    else printf("PASS  %-10s lists every ladder (%u)\n", "gympick", nreg);
-    if (pages < 2) { printf("FAIL  gympick    %u regions but only %u page -- the last ladder is unreachable\n", nreg, pages); bad++; }
-    else printf("PASS  %-10s needs %u pages and says so\n", "gympick", pages);
-    onRim(1);
-    if (!gymOpen || !gymPick) { printf("FAIL  gympick    closed while paging\n"); bad++; }
-    else if (rpickPage != 1) { printf("FAIL  gympick    did not advance a page (page=%u)\n", rpickPage); bad++; }
-    else printf("PASS  %-10s pages on the rim\n", "gympick");
-    // the LAST ladder must actually be selectable from the page it lands on
-    uint8_t last = (uint8_t)(nreg - 1);
-    rpickPage = (uint8_t)(last / RPICK_PER_PAGE_T());
-    if (rpickPage >= pages) { printf("FAIL  gympick    the last ladder is on no page\n"); bad++; }
-    else printf("PASS  %-10s the last ladder lands on page %u of %u\n", "gympick", rpickPage + 1, pages);
+    gymOpen = true; gymPick = false; gymRegion = 0; gymPage = 0;
+    bool seen[16] = { false };
+    int x, y, w, h; uiNavTabRect(1, &x, &y, &w, &h);
+    for (int i = 0; i < GYM_REGIONS; i++) {
+      seen[gymRegion % 16] = true;
+      onTap((int16_t)(x + w / 2), (int16_t)(y + h / 2));
+      if (!gymOpen || gymPick) break;
+    }
+    int n = 0; for (int i = 0; i < GYM_REGIONS; i++) n += seen[i];
+    if (n != GYM_REGIONS) { printf("FAIL  gympick    the ladder tabs reach %d of GYM_REGIONS=%d\n", n, (int)GYM_REGIONS); bad++; }
+    else printf("PASS  %-10s the ladder's tabs reach every ladder (%d)\n", "gympick", n);
+    if (gymRegion != 0 || !gymOpen || gymPick) { printf("FAIL  gympick    the tabs do not wrap back to the first ladder\n"); bad++; }
+    else printf("PASS  %-10s and wrap back to the first\n", "gympick");
   }
 
   // The sprite pack is a real gate: without it the region is not selectable,

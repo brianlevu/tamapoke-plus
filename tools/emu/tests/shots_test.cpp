@@ -1,3 +1,4 @@
+#include <array>
 // The --shot names the docs and the visual gate are judged on must show the
 // screen they are named for. The "medals" shot was the creature card's
 // PROGRESS page (medals moved to the player card long ago), so the gate was
@@ -52,17 +53,18 @@ static double diff(const Shot &a, const Shot &b) {
 
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
-  Shot medals = shoot("medals"), medals2 = shoot("medals2"), progress = shoot("progress");
+  // v13e (D6): progress merged into the profile, so the card has 3 pages and
+  // the "progress" shot went with its page
+  Shot medals = shoot("medals"), medals2 = shoot("medals2");
   Shot profile = shoot("profile"), battle = shoot("battle"), moves = shoot("moves");
   char m[200];
   snprintf(m, sizeof m, "the medals shot is the player card (%s)", medals.line.c_str());
   ck(has(medals, "screen=player"), m);
   ck(has(medals2, "screen=player"), "so is medals2");
-  ck(has(progress, "screen=card") && has(progress, "card_page=3"), "progress is the creature card's last page");
   ck(has(profile, "card_page=0") && has(battle, "card_page=1") && has(moves, "card_page=2"),
      "profile, battle and moves are card pages 0, 1 and 2");
-  double d = diff(medals, progress);
-  snprintf(m, sizeof m, "the medals and progress frames are different pictures (%.0f%% of pixels differ)", d * 100);
+  double d = diff(medals, profile);
+  snprintf(m, sizeof m, "the medals and profile frames are different pictures (%.0f%% of pixels differ)", d * 100);
   ck(d > 0.10, m);
 
   // firstboot is a NEW save even when the run passes --lvl 30 (the capture
@@ -87,10 +89,11 @@ int main() {
   // main_sdl.cpp itself, so a new shot is covered the day it is added. Pairs
   // that are the same picture ON PURPOSE are listed, with why.
   {
-    static const char *ALIAS[][3] = {
-      { "firstboot", "x_firstboot5", "nothing appears in a new game's first 5 s; x_firstboot15 differs" },
-      { "x_settle", "x_main_later", "the main screen is settled at 4 s and still the same at 9 s" },
-    };
+    // v13d: none. firstboot/x_firstboot5 were the same frame under two
+    // names, so x_firstboot5 is gone; x_settle/x_main_later have differed
+    // since the shot clock was pinned (v13b), so that alias was stale. A shot
+    // whose state cannot be reached now refuses instead of standing in.
+    static const std::vector<std::array<const char *, 3>> ALIAS = {};
     std::string src = EMU_BIN; src = src.substr(0, src.rfind('/')) + "/main_sdl.cpp";
     std::ifstream in(src); std::stringstream ss; ss << in.rdbuf();
     std::string text = ss.str();
@@ -121,8 +124,68 @@ int main() {
     }
     char m[400];
     snprintf(m, sizeof m, "all %d of %zu shot names render, and no two give the same bytes but the %zu listed aliases%s%s",
-             shotOk, names.size(), sizeof ALIAS / sizeof ALIAS[0], same ? " --" : "", list.c_str());
+             shotOk, names.size(), ALIAS.size(), same ? " --" : "", list.c_str());
     ck(shotOk == (int)names.size() && same == 0 && names.size() > 60, m);
+  }
+  // v13d: a shot whose state cannot be reached REFUSES (no picture) rather
+  // than filing a stand-in under its name -- and the same name still works
+  // where the state exists, so the refusal is not just a broken shot.
+  {
+    Shot no = shoot("evolving", "--dex 6 --lvl 30");
+    Shot yes = shoot("evolving", "--dex 4 --lvl 20 --console 'LVL 20'");
+    ck(no.px.empty() && !yes.px.empty(),
+       "evolving refuses for a creature that cannot evolve (dex 6) and still shoots dex 4 at 20");
+    Shot nl = shoot("learn", "--dex 25 --lvl 12");
+    Shot yl = shoot("learn", "--dex 6 --lvl 30");
+    ck(nl.px.empty() && !yl.px.empty(),
+       "learn refuses where no move is offered (dex 25 at 12) and still shoots dex 6 at 30");
+  }
+  // v13b: a shot is the same bytes every run. These read the wall clock
+  // before the shot clock was pinned (emuClockPin), and two runs of one build
+  // differed, so a pixel diff between builds could not be trusted.
+  {
+    struct D { const char *n, *a; };
+    static const D DRIFT[] = {
+      { "evolving", "--dex 4 --lvl 20 --console 'LVL 20'" },   // v13d: dex 6 refuses (cannot evolve)
+      { "x_poops", "--dex 6 --lvl 30" }, { "x_main_later", "--dex 6 --lvl 30" },
+      { "x_sleep", "--dex 6 --lvl 30" }, { "x_game", "--dex 6 --lvl 30" }, { "x_feeding", "--dex 6 --lvl 30" },
+      { "battleanim", "--dex 6 --lvl 30" }, { "nav_alt_hint", "--dex 6 --lvl 30" }, { "nav_alt_hintbar", "--dex 6 --lvl 30" }, { "nav_alt_midswipe", "--dex 6 --lvl 30" },
+      { "main", "--dex 6 --lvl 30" },
+    };
+    int same = 0, n = 0; std::string list;
+    for (auto &d : DRIFT) {
+      Shot a = shoot(d.n, d.a), b = shoot(d.n, d.a), c = shoot(d.n, d.a);
+      n++;
+      if (!a.px.empty() && a.px == b.px && b.px == c.px) same++;
+      else list += std::string(" ") + d.n;
+    }
+    char m[300];
+    snprintf(m, sizeof m, "%d of %d timing-sensitive shots give the same bytes in 3 runs%s%s", same, n, list.empty() ? "" : " -- not:", list.c_str());
+    ck(same == n, m);
+  }
+  // A battle shot is the same picture every run. The gate could not judge the
+  // battleanim hour variants because each run caught the idle pose and the
+  // queued turn at a different moment; the battle shots now run on a pinned
+  // clock. Three runs each, byte-compared, including a battle started from
+  // --console (the longname/photo_case captures are built that way).
+  {
+    struct { const char *name, *args; } B[] = {
+      { "battleanim", "--console 'TIME 1765008000'" },
+      { "battleanim", "--console 'TIME 1765058400'" },
+      { "battleanim_hit", "" },
+      { "btlmsg", "" },
+      { "x_settle", "--dex 12 --lvl 83 --console 'TIME 1765040400;BATTLE 931 83'" },
+    };
+    int stable = 0, n = 0; std::string list;
+    for (auto &b : B) {
+      n++;
+      Shot a = shoot(b.name, b.args), c = shoot(b.name, b.args), d = shoot(b.name, b.args);
+      if (!a.px.empty() && a.px == c.px && a.px == d.px) stable++;
+      else list += std::string(" ") + b.name;
+    }
+    char m[300];
+    snprintf(m, sizeof m, "%d of %d battle shots give the same bytes on three runs%s", stable, n, list.c_str());
+    ck(stable == n, m);
   }
   printf("%s\n", bad ? "FAILURES" : "all good");
   return bad ? 1 : 0;

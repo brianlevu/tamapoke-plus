@@ -21,6 +21,14 @@ String FakeSerial::readStringUntil(char){return String("");}
 
 void uiConfirmRects(int *b1x, int *b2x, int *y, int *w, int *h);
 void setup(); void render(); void battleTap(int16_t,int16_t);
+// v13g: the battle ignores taps for BTL_TAP_GUARD_MS after its screen changes
+// (a bounce on BACK must not land on RUN), and a finger cannot tap twice in
+// the same millisecond: each tap here comes a finger's beat after the last.
+void emuFreezeClock(bool on); void emuClockStep(uint32_t ms); bool emuClockFrozen();
+static void fingerTap(int16_t x, int16_t y) {
+  bool was = emuClockFrozen(); emuFreezeClock(true); emuClockStep(300); emuFreezeClock(was);
+  battleTap(x, y);
+}
 extern Pet pet;
 extern Link lan;
 extern bool battleOpen, btlLink, btlLinkHost, btlOver, btlWon, lanOpen;
@@ -104,7 +112,9 @@ int main(){
   btlMenu = 2;                       // the POKEMON list
   uint8_t was = btlSquadAt;
   sent = 0;
-  battleTap(69 + 168 + 10, 286 + 10);   // cell 1 of the switch grid
+  { void btlSwitchCellRect(int i, int *x, int *y, int *w, int *h);
+    int sx, sy, sw, sh; btlSwitchCellRect(1, &sx, &sy, &sw, &sh);
+    fingerTap((int16_t)(sx + 10), (int16_t)(sy + 10)); }   // cell 1 of the switch sheet
   ck(btlSquadAt==was, "the guest does not switch locally");
   ck(sent==1 && lastPkt[0]==LM_ACT, "it sends the request instead");
   ck(LINK_ACT_IS_SWITCH(lastPkt[3]) && LINK_ACT_SLOT(lastPkt[3])==1,
@@ -119,7 +129,7 @@ int main(){
   btlMyAct = 0;
   btlMenu = 1;                       // the move grid
   uint16_t hpWas = btlFoe.hp;
-  battleTap(69 + 10, 286 + 10);      // move slot 0
+  fingerTap(69 + 10, 286 + 10);      // move slot 0
   ck(btlMyAct != 0, "the host latches its move while the rival is still choosing");
   ck(btlFoe.hp == hpWas, "and nothing is resolved yet");
   lan.pendingAct = LINK_ACT_MOVE(0);
@@ -182,7 +192,7 @@ int main(){
     render();                      // renderBattle() arms the wait clock
     ck(lanWaitSince != 0, "renderBattle arms the wait clock once waiting starts");
 
-    battleTap(233, 410);           // BTL_BACK_X..+W, BTL_BACK_Y..+H
+    fingerTap(233, 410);           // BTL_BACK_X..+W, BTL_BACK_Y..+H
     ck(!lanQuitConfirm, "too early: QUIT is not offered yet");
 
     // Unsigned wraparound subtraction, same idiom link.cpp's own timeouts use:
@@ -190,19 +200,19 @@ int main(){
     // difference is ever read back.
     lanWaitSince = millis() - 30001;   // the wait "began" 30s+ ago
     render();
-    battleTap(233, 410);
+    fingerTap(233, 410);
     ck(lanQuitConfirm, "tapping QUIT after the wait arms the confirm");
 
     { int x1, x2, cy, cw, ch; uiConfirmRects(&x1, &x2, &cy, &cw, &ch);
-      battleTap(x2 + cw / 2, cy + ch / 2); }   // NO, on the right
+      fingerTap(x2 + cw / 2, cy + ch / 2); }   // NO, on the right
     ck(!lanQuitConfirm && btlLink, "NO keeps the fight going");
 
     lanWaitSince = millis() - 30001;
     render();
-    battleTap(233, 410);
+    fingerTap(233, 410);
     ck(lanQuitConfirm, "QUIT is offered again on the next long wait");
     { int x1, x2, cy, cw, ch; uiConfirmRects(&x1, &x2, &cy, &cw, &ch);
-      battleTap(x1 + cw / 2, cy + ch / 2); }   // YES, on the left
+      fingerTap(x1 + cw / 2, cy + ch / 2); }   // YES, on the left
     ck(!btlLink && lanOpen && !lanQuitConfirm,
        "YES leaves the fight for good, same as RUN already could");
   }

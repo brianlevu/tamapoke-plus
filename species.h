@@ -16,6 +16,7 @@
 #define UI_TEXT_WARN 0x92A0  // #935706
 #define UI_TEXT_BAD 0xB983  // #bd301b
 #define UI_TRACK 0xDE97  // #d8d2bd
+#define UI_DISABLED_TEXT 0x5ACB  // #5a595a
 #define UI_GROOVE_DAY 0x2946  // #2a2a36
 #define UI_GROOVE_NIGHT 0xDEFE  // #d8dcf0
 #define UI_SCROLL_DAY 0x8C2E  // #8d8573
@@ -86,6 +87,8 @@ static inline uint16_t spriteColor(char ch) {
     case 'L': return 0x6BF7;  // #6f7cb8
     case 's': return 0xAD97;  // #aab0bc
     case 'S': return 0x7BF1;  // #787e8c
+    case 'v': return 0x9ADA;  // #9c5ad0
+    case 'V': return 0x69F4;  // #6c3fa0
     default: return 0;
   }
 }
@@ -407,20 +410,20 @@ static const char* const SPR_BLASTOISE[32] = {  // 32x32
 
 static const char* const SPR_ICON_FOOD[16] = {  // 16x16
   "................",
-  "................",
-  "...........k....",
-  "........k.kk....",
-  "........k.......",
-  ".......krk......",
-  ".....kkrrrkk....",
-  "....krwrrrrrk...",
-  "....kwrrrrrrk...",
-  "...krrrrrrrrRk..",
-  "...krrrrrrrrRk..",
-  "....krrrrrrrk...",
-  "....krrrrrrRk...",
-  ".....kkRRRkk....",
-  ".......kkk......",
+  ".......kk.kkk...",
+  "......kgkkgggk..",
+  ".....kgggkggk...",
+  "......kkkkkk....",
+  "....kkrrrrrkk...",
+  "...kr..rrrrrRk..",
+  "..kr.rrrrrrrRRk.",
+  "..krrrrrrrrrRRk.",
+  "..krrrrrrrrrRRk.",
+  "..krrrrrrrrRRRk.",
+  "..krrrrrrrRRRRk.",
+  "...krrrrrRRRRk..",
+  "...kkrrRRRRRkk..",
+  ".....kkkkkkk....",
   "................",
 };
 
@@ -500,61 +503,80 @@ static const char* const SPR_ICON_TRAIN[16] = {  // 16x16
   "................",
 };
 
+static const char* const SPR_ICON_BERRY_R[16] = {  // 16x16
+  "........kk......",
+  ".......kggkk....",
+  "........kgGGk...",
+  ".......kGkkk....",
+  "......kGGk......",
+  "......kGkGk.....",
+  ".....kGk.kGk....",
+  "...kkGk..kGkk...",
+  "..krrrk..krrrk..",
+  ".krwrrrkkrwrrrk.",
+  "krwrrrrRrwrrrrRk",
+  "krrrrrRRrrrrrRRk",
+  "krrrrRRRrrrrRRRk",
+  ".krrRRRkkrrRRRk.",
+  "..kRRRk..kRRRk..",
+  "...kkk....kkk...",
+};
+
 static const char* const SPR_ICON_BERRY_B[16] = {  // 16x16
-  "................",
-  "................",
-  "...........k....",
-  "........k.k.....",
   "........k.......",
-  ".......kbk......",
-  ".....kkbbbkk....",
-  "....kbwbbbbbk...",
-  "....kwbbbbbbk...",
-  "...kbbbbbbbbBk..",
-  "...kbbbbbbbbBk..",
-  "....kbbbbbbbk...",
-  "....kbbbbbbBk...",
-  ".....kkBBBkk....",
-  ".......kkk......",
-  "................",
+  ".......kCk......",
+  "....kk.kCk.kk...",
+  "....kgkkCkkgk...",
+  ".....kgGgGgk....",
+  "....kbbgGgBBk...",
+  "...kbwbBBBBBBk..",
+  "..kbwbBBBBBBBNk.",
+  "..kbbBBBBBBBNNk.",
+  ".kbBBBBBBBBNNNk.",
+  ".kBBBBBBBBNNNNk.",
+  "..kBBBBBBNNNNk..",
+  "..kBBBBBNNNNNk..",
+  "...kBBBNNNNNk...",
+  "....kkNNNNkk....",
+  "......kkkk......",
 };
 
 static const char* const SPR_ICON_BERRY_G[16] = {  // 16x16
-  "................",
-  "................",
-  "...........k....",
-  "........k.k.....",
   "........k.......",
-  ".......kgk......",
-  ".....kkgggkk....",
-  "....kgwgggggk...",
-  "....kwggggggk...",
-  "...kggggggggGk..",
-  "...kggggggggGk..",
-  "....kgggggggk...",
-  "....kggggggGk...",
-  ".....kkGGGkk....",
-  ".......kkk......",
-  "................",
+  ".......kCk.kkk..",
+  "..kkk..kCkkgggk.",
+  ".kgggkkkCkgGGk..",
+  "..kgGGkkCkkkk...",
+  "...kkkgGGGk.....",
+  ".....kgGGGdk....",
+  "....kgGGGGdk....",
+  "...kgwGGGGGdk...",
+  "..kgwGGGGGGGdk..",
+  "..kgGGGGGGGddk..",
+  ".kgGGGGGGGGdddk.",
+  ".kgGGGGGGGddddk.",
+  "..kGGGGGGddddk..",
+  "...kkGGddddkk...",
+  ".....kkkkkk.....",
 };
 
 static const char* const SPR_ICON_CANDY[16] = {  // 16x16
-  "................",
-  "................",
-  "................",
-  "................",
-  "................",
-  "......kkkkk.....",
-  "..k..kpwpppk.k..",
-  "...kkpwpppppk...",
-  "..kpppppPppPpk..",
-  "...kkppppPpPk...",
-  "..k..kppppPk.k..",
-  "......kkkkk.....",
-  "................",
-  "................",
-  "................",
-  "................",
+  ".......kk.......",
+  "......krrk......",
+  ".....krwrRk.....",
+  ".....kkrRkk.....",
+  "....kvvvvVVk....",
+  "...kkvlvvVVkk...",
+  "..kvvvvvvvvVVk..",
+  ".kkvlvvvvvvVVkk.",
+  "kvvvvvvvvvvvvVVk",
+  "kvVvvVvvVvvVVVVk",
+  ".kyycyycyycYYck.",
+  ".kyycyycyycYYck.",
+  "..kycyycyycYYk..",
+  "..kycyycyycYYk..",
+  "..kycyycyycYYk..",
+  "...kkkkkkkkkk...",
 };
 
 static const char* const SPR_EGG[32] = {  // 32x32

@@ -18,7 +18,7 @@ enum StrId : uint8_t {
   // huevo
   S_EGG_HDR, S_EGG_LEGEND, S_EGG_RARE, S_EGG_TOUCH, S_EGG_MOVES, S_EGG_ALMOST,
   // formatos compartidos
-  S_POKEDEX_FMT,   // "POKEDEX %u/151"
+  S_POKEDEX_FMT,   // "%u/%u": the dex count, drawn after a Poke Ball (drawDexCount)
   S_NAME_FMT,      // "%s%s Nv.%u"
   // dialogo soltar
   S_RELEASE_FMT, S_YES, S_NO,
@@ -161,8 +161,8 @@ enum StrId : uint8_t {
   S_LAN_LOST_1, S_LAN_LOST_N,
   // the Poke Mart
   S_MART,           // screen title
-  S_MART_RATE,      // the exchange rate, e.g. "1 pedometer step = $1"
-  S_MART_STEPS_FMT, // "your lifetime step count: %lu"
+  S_MART_RATE,      // the exchange rate, e.g. "1 step = $1"
+  S_MART_STEPS_FMT, // "your lifetime step count: %lu" (off the Mart since v13; kept for the table)
   S_WALLET_FMT,     // "Wallet: $%lu"
   S_MART_BUY_Q,     // buy confirm: "Buy %s?"
   S_MART_PRICE_FMT, // buy confirm sub-line: "COST: $%lu"
@@ -180,13 +180,59 @@ enum StrId : uint8_t {
   S_DONE,   // a minigame's exit chip
   S_VOLUME,   // settings: the volume row
   S_TIME_ROW_FMT,   // settings: the clock row, "TIME 12:00"
+  S_PARTY_REPLACE,   // party chooser title, one line: the party is full
+  S_GOOD_MORNING,   // v13h: the morning toast when it wakes for you
+  S_GR_MORNING,   // v13h greeting, named (<name>): Good morning, <name>!
+  S_GR_AFTERNOON,   // v13h greeting, named (<name>): Good afternoon, <name>!
+  S_GR_EVENING,   // v13h greeting, named (<name>): Good evening, <name>!
+  S_GR_MISSED,   // v13h greeting, named (<name>): Missed you, <name>!
+  S_GR_HUNGRY,   // v13h greeting, named (<name>): <name>! I'm hungry!
+  S_GR_MESSY,   // v13h greeting, named (<name>): <name>, it's messy here...
+  S_GR_PLAY,   // v13h greeting, named (<name>): Let's play, <name>!
+  S_GR_HI,   // v13h greeting, named (<name>): Hi <name>!
+  S_GR_BACK,   // v13h greeting, named (<name>): <name> is back!
+  S_GR_YAY,   // v13h greeting, named (<name>): Yay, <name>!
+  S_GR_AGAIN,   // v13h greeting, named (<name>): Hello again, <name>!
+  S_GR_BEST,   // v13h greeting, named (<name>): You're my best friend, <name>!
+  S_GRN_AFTERNOON,   // v13h greeting, no name: Good afternoon!
+  S_GRN_EVENING,   // v13h greeting, no name: Good evening!
+  S_GRN_MISSED,   // v13h greeting, no name: I missed you!
+  S_GRN_HUNGRY,   // v13h greeting, no name: I'm hungry!
+  S_GRN_MESSY,   // v13h greeting, no name: It's messy here...
+  S_GRN_PLAY,   // v13h greeting, no name: Let's play!
+  S_GRN_HI,   // v13h greeting, no name: Hi there!
+  S_GRN_BACK,   // v13h greeting, no name: You're back!
+  S_GRN_YAY,   // v13h greeting, no name: Yay!
+  S_GRN_AGAIN,   // v13h greeting, no name: Hello again!
+  S_GRN_BEST,   // v13h greeting, no name: You're my best friend!
+  S_NAV_USE_BAR,   // v13g: the hint over the strip after a refused sideways swipe inside
+  S_RUN_Q,         // v13g: RUN asks first
+  // v13k (NAVSYS): appended as one block, so a parallel branch's own block merges
+  S_SWAP,          // the swap banner over the party ring and the box shelves
+  S_GYM_BTN,       // the GYM cell of the gym tile's two-way choice
+  S_LINK_BTN,      // the LINK cell, and the link page's title
+  S_OK_BTN,        // the results' green button
+  S_CAUGHT_TITLE,  // the catch result's title
+  // v13l: more life (one block, at the end, so a parallel branch's strings merge cleanly)
+  S_LIFE_GIFT_FMT,    // "+1 %s": a gift the creature found (the item's name)
+  S_LIFE_ANNIV_FMT,   // "Day %u with %s!": an anniversary, with the trainer's name
+  S_LIFE_ANNIVN_FMT,  // "Day %u together!": the same, with no trainer name set
+  // v13n: one-line named greetings (one block, at the end). When the named line
+  // needs two lines and those would cover the head, the greeting says this
+  // shorter named line before it gives up the child's name (uiGreetSay).
+  S_GR1_BEST,         // "My best friend, %s!"
+  S_GR1_MESSY,        // "%s, so messy..."
+  // v13p2 (proxy fix A): the team and LINK pickers' bar word, "TEAM 1/2". It
+  // was the battle menu's PARTY, which is a ring screen's name: a kid read the
+  // bar as "I swiped to PARTY". Never equal to any ring screen's name in its
+  // language (FR/DE/IT call the party TEAM, so they say EQUIPE/AUSWAHL/SQUADRA).
+  S_PICK_TEAM,
   STR_COUNT
 };
 
 const char *T(StrId id);       // texto en el idioma activo
 const char *moveName(uint8_t move);  // localized display name; move ID stays stable
 const char *medalName(int i);  // banner de medalla (MED_COUNT)
-const char *medalLabel(int i); // etiqueta corta de medalla
 const char *medalDesc(int i);  // descripcion larga de medalla
 
 void loadLang();             // lee el idioma de NVS (llamar en setup)

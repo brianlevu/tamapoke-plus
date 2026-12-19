@@ -135,10 +135,15 @@ struct FakeSerial {
 extern FakeSerial Serial;
 
 // The sketch registers a save flush here so a SOFTWARE restart cannot lose the
-// last few minutes. There is nothing to hook on the desktop, and the emulator
-// re-execs itself for PANIC/WDT rather than going through esp_restart().
+// last few minutes. The stub KEEPS it (v13j): it used to drop it, so no test
+// could see the handler write the in-RAM creature back over an IMPORT that had
+// just replaced the save -- found on a board instead. A FakeESP::restart() that
+// means "the board restarts" calls emuRunShutdownHandlers() first, as
+// esp_restart() does. (PANIC/WDT re-exec and skip it, as a crash does.)
 typedef void (*shutdown_handler_t)();
-inline int esp_register_shutdown_handler(shutdown_handler_t) { return 0; }
+inline shutdown_handler_t &emuShutdownHandler() { static shutdown_handler_t h = nullptr; return h; }
+inline int esp_register_shutdown_handler(shutdown_handler_t h) { emuShutdownHandler() = h; return 0; }
+inline void emuRunShutdownHandlers() { if (emuShutdownHandler()) emuShutdownHandler()(); }
 
 struct FakeESP {
   // A fixed, obviously-fake value. The board reports its efuse MAC so the web

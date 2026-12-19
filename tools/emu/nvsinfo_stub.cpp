@@ -28,7 +28,13 @@ bool nvsEntryStats(uint32_t *used, uint32_t *available, uint32_t *total) {
 const char *nvsProbeWrite() { return "ESP_OK"; }
 const char *nvsProbeKey(const char *) { return "ESP_OK"; }
 const char *nvsProbeBlobWrite(const char *, const void *, size_t) { return "ESP_OK"; }
-int nvsNamespaceKeys() { return (int)nvs().size(); }
+// The "tamapoke" namespace only, as on a board: the USB death record lives in
+// its own namespace and a factory reset neither clears nor counts it.
+int nvsNamespaceKeys() {
+  int n = 0;
+  for (auto &kv : nvs()) n += nvsKeyInNs(kv.first, NVS_SAVE_NS);
+  return n;
+}
 void logKeyFailure(const char *context, const char *key) {
   Serial.printf("save: %s key '%s' failed (emulator -- should not happen)\n",
                 context, key);

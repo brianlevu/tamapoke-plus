@@ -53,7 +53,6 @@ void uiTouchLogPut(char kind, int x0, int y0, int x1, int y1, uint32_t dt, uint8
 void uiTouchLogClear();
 
 void render();
-void uiDrawBackPillAt(int dy);
 void uiNavBlocked();
 extern uint32_t gNavHintUntil;
 extern Arduino_Canvas *gfx;
@@ -218,16 +217,19 @@ int main() {
       if (gfx->buffer()[y * 466 + x] != before[y * 466 + x]) diff++;
     snprintf(m, sizeof m, "after swipes, the exit's rows (y 380..465) are pixel-identical (%d differ)", diff);
     ck(diff == 0, m);
-    // the pill is the shared BACK pill, drawn by the same function as the player card's
-    uint16_t bg = gfx->buffer()[420 * 466 + 140];
-    static uint16_t kb[466 * 466];
-    memcpy(kb, gfx->buffer(), sizeof kb);
-    gfx->fillRect(160, 398, 146, 48, bg);
-    uiDrawBackPillAt(402);
-    int pd = 0;
-    for (int y = 398; y < 446; y++) for (int x = 160; x < 306; x++) if (gfx->buffer()[y * 466 + x] != kb[y * 466 + x]) pd++;
-    snprintf(m, sizeof m, "the keyboard's exit is the shared BACK pill, pixel for pixel (%d differ)", pd);
-    ck(pd == 0, m);
+    // v13e (I2): the exit is the inside strip from y 394 -- ink, the cream
+    // "v BACK" and the track-coloured parent name, nothing else -- and no
+    // key cell reaches it (the last row cedes its gutter in every column)
+    int pd = 0, inkPx = 0;
+    for (int y = 394; y < 466; y++) for (int x = 0; x < 466; x++) {
+      int dx = x - 233, dy = y - 233; if (dx * dx + dy * dy > 229 * 229) continue;
+      uint16_t c = gfx->buffer()[y * 466 + x];
+      if (c == 0x2946) inkPx++; else if (c != 0xF77C && c != 0xDE97) pd++;
+    }
+    int keyIn = 0;
+    for (int y = 394; y < 466; y++) for (int x = 0; x < 466; x++) if (uiKbKeyAt(x, y) >= 0) keyIn++;
+    snprintf(m, sizeof m, "the keyboard's exit is the inside strip from y 394: %d ink px, %d px of another colour, %d key-cell px in it", inkPx, pd, keyIn);
+    ck(pd == 0 && inkPx > 10000 && keyIn == 0, m);
     { int x, y, w, h; uiKbCancelRect(&x, &y, &w, &h, false); finger(x + w / 2, y + h / 2, 2, 2, 100); }
     ck(!kbOpen, "and the exit still leaves");
   }

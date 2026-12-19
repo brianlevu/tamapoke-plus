@@ -10,10 +10,10 @@ I made this edition for my kids. It adds a custom creature line (ELLO), five
 player characters named after the family, painted scenes, and a lot of work on
 making every screen easy to read and easy to leave.
 
-Every screen image below is the real firmware, run in the desktop emulator
-that ships in this repo (`tools/emu/`). They are not mock-ups. Two things are
-changed on purpose, and the captions say so: the upstream battle background is
-greyed out, and the player characters use the placeholder art.
+Every screen image below is the real firmware 3.48, run in the desktop
+emulator that ships in this repo (`tools/emu/`), then cropped to the round
+glass. They are not mock-ups. One thing is changed on purpose: the player
+characters use the repo's placeholder art.
 
 > **A fork of a fork of a fork.** None of this would exist without:
 >
@@ -34,64 +34,51 @@ greyed out, and the player characters use the placeholder art.
 
 ---
 
-## My additions
+## What is in it
+
+The newest firmware is **3.48**. See [the release notes](docs/release-notes/v3.48.md).
+
+![ELLO on the home screen](docs/img/hero.png)
 
 ### 1. A bigger pet, in a painted scene
 
-The creature is now drawn 2-3 times larger, at a whole-number scale so the
-pixels stay crisp. The flat night sky is replaced by a painted scene.
+The creature is drawn 2-3 times larger, at a whole-number scale so the pixels
+stay crisp, in a painted scene that follows the clock: morning, day, sunset
+and night. Every label sits on its own backing so it reads at 4.5:1 contrast
+or better in all four.
 
-![Home screen before and after](docs/img/ba_home.png)
+![Four home scenes](docs/img/home_scenes.png)
 
-The scene follows the clock. There are four, and every label sits on its own
-backing so it reads at 4.5:1 contrast or better in all of them.
+### 2. Care that feels like care
 
-![Four home scenes](docs/img/time_of_day.png)
+The FEED tile is one big berry. Tap it and pick a food: Cheri, Oran or Wepear
+berries, or a Poke Puff. Each creature has a favourite. It says hello by
+name when the screen wakes, goes to bed on its own at 20:00, sulks when hungry
+and gets visitors on the ground.
 
-### 2. Navigation you can see
+![Food choices, a feeding, a greeting](docs/img/care.png)
 
-The upstream screens moved with hidden swipes and a small "tap: back" line.
-My kids had trouble finding where to tap or which way to swipe. Now every
-screen has:
+![Asleep, hungry, and after a mess](docs/img/life.png)
 
-- **named side tabs** that say where a swipe goes (the word on the tab is the
-  title of the screen it opens);
-- **one BACK pill** at the bottom, in the same place on every screen;
-- **a sound for every tap and swipe**, and a "NOPE" sound for a tap that does
-  nothing.
+### 3. Navigation you can see
 
-![Navigation before and after](docs/img/ba_nav.png)
+The upstream screens moved with hidden swipes. My kids could not find where to
+tap. Now every screen has named side tabs with page numbers, one BACK strip in
+the same place that says where it goes, and a sound for every tap and swipe
+(and a "NOPE" for a tap that does nothing). RELEASE lives in the menu, in red,
+and asks twice, and the second time **YES moves to the other side**.
 
-| Swipe or tap a tab | BACK always works |
-|---|---|
-| ![Swiping between tabs](docs/img/swipe.gif) | ![The BACK pill](docs/img/back.gif) |
+![Menu, profile, medals and team](docs/img/me.png)
 
-The same tabs and the same BACK pill, everywhere:
+### 4. Battles and gyms
 
-![Same tabs and BACK on every screen](docs/img/nav_everywhere.png)
+New backgrounds, centred HP plates, move types as colour dots, a BACK strip
+under the moves, and RUN asks first. Gym rematches work, and the ladder opens
+on your next unbeaten gym. Medals and badges track the wins.
 
-### 3. Release asks twice, and moves YES
+![Battle, moves, a hit](docs/img/battle.png)
 
-Upstream, holding the pet for 3 seconds opened "release", and a child could
-lose a pet by accident. Now RELEASE lives in the menu, in red. It asks twice,
-and the second time **YES moves to the other side**. A double tap in one spot
-lands on NO.
-
-![Release asks twice](docs/img/release_steps.png)
-
-<p align="center"><img src="docs/img/release.gif" width="380" alt="The release flow: a second tap in the same spot lands on NO"></p>
-
-Every yes/no dialog uses one style and one colour rule: green does something,
-red cannot be undone, neutral cancels.
-
-### 4. Battles
-
-New backgrounds, a BACK pill under the moves, move types spelled out, and
-creatures that stay inside the round glass in every animation frame.
-
-![Battle before and after](docs/img/ba_battle.png)
-
-<p align="center"><img src="docs/img/battle.gif" width="380" alt="A battle turn: tap a move; the turn resolves and both HP bars drop; then each move is named in turn"></p>
+![Gym ladder and a gym fight](docs/img/gyms.png)
 
 The twelve battle backgrounds are new, original art. They replace the old set,
 whose source was never known. How they were made (model, prompts, seeds and
@@ -99,7 +86,17 @@ processing) is in [CREDITS.md](CREDITS.md#battle-and-home-backgrounds).
 
 ![12 original battle backgrounds](docs/img/battle_backs.png)
 
-### 5. Five player characters
+### 5. Dex, box and moves
+
+A Pokedex like the games: seen is a dark shape, caught is colour, raised gets
+a star, and the counter reads caught over total. The box pages with side tabs,
+and a creature can always learn at least one move.
+
+![Dex pages and the box](docs/img/dex_players.png)
+
+![Box and move learning](docs/img/more.png)
+
+### 6. Five player characters
 
 DENIS, DAMELI, BOM, LEIA and AIDAN, one for each kid. Pick one from the player
 card; the name and colour carry through the game.
@@ -111,7 +108,7 @@ The art shown here is the repo's **placeholder** set
 Gen 1 sprites instead, `tools/gen_avatars.py` fetches them on your own machine.
 They are never committed. See [BUILD.md](BUILD.md#2-the-player-character-sprites).
 
-### 6. ELLO, a custom creature line
+### 7. ELLO, a custom creature line
 
 ELLO (#1026) is a round orange bear, based on our family's own drawing. It is the starter on
 a new save, and it evolves into ELLOW (#1027) at level 16 and ELLOMEGA (#1028)
@@ -120,9 +117,7 @@ build with no download.
 
 ![The ELLO line](docs/img/ello_line.png)
 
-### 7. Settings, sound and power
-
-![Settings before and after](docs/img/ba_settings.png)
+### 8. Settings, sound and power
 
 - **Sound**: smooth notes (ramped, no clipping, no pop on the first sound),
   exactly one sound per tap, and a default volume of 3.
@@ -132,9 +127,9 @@ build with no download.
   it. The wake path is tested on the board for both soft and deep sleep.
 - **Easier start**: a new game starts with 50 POKE BALLs, 3 POTIONs and $500.
 
-### 8. Tests that look at the screen
+### 9. Tests that look at the screen
 
-The emulator runs 55 headless test suites against the real firmware. New ones
+The emulator runs 88 headless test suites against the real firmware. New ones
 in this edition check things a person would notice:
 
 - `layout_test`: every key, title and battle sprite stays inside the round

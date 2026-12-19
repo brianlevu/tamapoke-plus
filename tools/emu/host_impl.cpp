@@ -164,25 +164,24 @@ bool usbPresent() { return g_emuUsb; }
 
 // The USB-Serial-JTAG controller (usbhw.cpp on a board). By default a host is
 // attached and polling: the frame number moves on every sample and the IN
-// token latch is always set, so the watchdog never acts unless a test says so.
-// g_emuUsbFrozen stops SOF; g_emuUsbTok=false stops the polling; ep1 holds the
-// FIFO's write/read addresses. The pull calls are counted, never acted on.
+// token latch is always set. g_emuUsbFrozen stops SOF (the link died);
+// g_emuUsbTok=false stops the polling; ep1 holds the FIFO's write/read
+// addresses; g_emuUsbErr is the bus-error count.
 bool g_emuUsbFrozen = false, g_emuUsbTok = true;
 uint8_t g_emuUsbWr = 0, g_emuUsbRd = 0;
-int g_emuUsbPullOff = 0, g_emuUsbPullOffFull = 0, g_emuUsbPullOn = 0;
+uint32_t g_emuUsbErr = 0;
 static uint16_t g_emuUsbFrame = 0;
 void usbHwSample(UsbLinkSample &s, bool vbus) {
   s.vbus = vbus;
+  s.plug = !g_emuUsbFrozen;
   if (!g_emuUsbFrozen) g_emuUsbFrame = (uint16_t)((g_emuUsbFrame + 1) & 0x7FF);
   s.frame = g_emuUsbFrame;
   s.inToken = g_emuUsbTok;
   s.ep1Wr = g_emuUsbWr;
   s.ep1Rd = g_emuUsbRd;
 }
-uint32_t usbHwErrors() { return 0; }
+uint32_t usbHwErrors() { return g_emuUsbErr; }
 bool usbHwPlugged() { return !g_emuUsbFrozen; }
-void usbHwPullOff(bool full) { if (full) g_emuUsbPullOffFull++; else g_emuUsbPullOff++; }
-void usbHwPullOn() { g_emuUsbPullOn++; }
 void pwrSetup() {}
 // The PMU's three interrupt status registers, for power_test to latch a short
 // press or a failed read (-1) into; pwrPoll() decodes them with the firmware's
@@ -215,7 +214,9 @@ float pedoLastMagnitude() { return 0.0f; }
 // calls it directly (see logCkptFailure()), so plain CORE-only test binaries
 // that never link the rest of this file need it too. Kept separate rather
 // than duplicated so a test linking both does not get two definitions.
-bool nvsLowOnSpace() { return false; }
+// usblink_test sets it to prove the death record yields to a nearly full NVS.
+bool g_emuNvsLow = false;
+bool nvsLowOnSpace() { return g_emuNvsLow; }
 void nvsReport(const char *) {}
 
 // --- audio (silent) ---

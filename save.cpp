@@ -34,6 +34,7 @@ const SaveField SAVE_FIELDS[] = {
   { "reg", SK_U8 },     { "eggR", SK_BYTES }, { "regn", SK_U8 },
   { "badgX", SK_BYTES },{ "badhX", SK_BYTES },
   { "badh", SK_U16 },   { "dexreg", SK_BYTES }, { "dexsh", SK_BYTES },
+  { "dexsn", SK_BYTES },  { "dexcg", SK_BYTES },   // v13i: SEEN and CAUGHT
   { "strk", SK_U16 },   { "bstrk", SK_U16 },  { "cday", SK_U32 },
   { "medal", SK_U16 },  { "tmedal", SK_U16 }, { "mstone", SK_U16 },
   { "ghi", SK_U16 },    { "shi", SK_U16 },    { "qhi", SK_U16 },

@@ -23,6 +23,10 @@ constexpr uint8_t WILD_SHINY_IV_FLOOR = 20;
 
 constexpr uint8_t WILD_BONUS_DROP_CHANCE = 30;   // percent, one extra item
 constexpr uint8_t WILD_LEVEL_SPREAD = 5;         // either side of the player
+// HARD (v13e): above the player's strongest creature, never the whole ladder.
+// 1..100 made a hard encounter a coin toss between a free win and a wall.
+constexpr uint8_t WILD_HARD_ABOVE_MIN = 2;       // levels over the team's best
+constexpr uint8_t WILD_HARD_ABOVE_MAX = 8;
 
 uint32_t wildShinyThreshold(uint8_t bonus);
 bool wildShinyForRoll(uint32_t roll, uint8_t bonus);
@@ -35,11 +39,14 @@ void wildApplyShiny(bool shiny, uint8_t &ivAtk, uint8_t &ivDef,
 uint8_t wildCaptureChance(uint8_t rarity, uint16_t hp, uint16_t maxHp,
                           bool hasStatus, int16_t ballPct);
 
-// The band a wild creature's level is drawn from. Hard opens the whole ladder;
-// normal stays within WILD_LEVEL_SPREAD either side of the player so an
-// encounter is always winnable.
-uint8_t wildLevelMin(uint8_t playerLevel, bool hard);
-uint8_t wildLevelMax(uint8_t playerLevel, bool hard);
+// The band a wild creature's level is drawn from. Normal stays within
+// WILD_LEVEL_SPREAD either side of the live creature, so an encounter is
+// always winnable. Hard sits WILD_HARD_ABOVE_MIN..MAX levels over `teamTop`,
+// the best level among the creatures the player can field (the live one and
+// the party) -- a real step up from what they have, and never a level 100 for
+// a level 12 team. Both clamp to 1..MAX_LEVEL.
+uint8_t wildLevelMin(uint8_t playerLevel, uint8_t teamTop, bool hard);
+uint8_t wildLevelMax(uint8_t playerLevel, uint8_t teamTop, bool hard);
 
 // Normal grants one weighted item, hard two. Both then make one independent
 // roll for a single bonus item.

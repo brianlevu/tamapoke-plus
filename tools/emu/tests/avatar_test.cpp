@@ -320,8 +320,10 @@ int main(){
     ck(p.avatar == 3 && !strcmp(p.trainerName, "ZED"), "a rename after a pick keeps the character and the new name");
   }
   pump(4);
-  ck(scr() == "player" && printedTimes("ZED") == 1 && printedTimes("LEIA") == 1,
-     "renamed, the card shows the name ZED and the caption LEIA");
+  // v13d (D8): one name per card. The caption named the character under a
+  // title naming the trainer -- two people on one card, to a child
+  ck(scr() == "player" && printedTimes("ZED") == 1 && printedTimes("LEIA") == 0,
+     "renamed, the card shows the name ZED and no character caption");
 
   // ---- the console picks the same way
   std::string o = runConsole({"AVATAR 2", "STATS"});
